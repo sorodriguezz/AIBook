@@ -1,6 +1,6 @@
 [package]
 name = "aibook"
-version = "0.1.11"
+version = "0.1.12"
 description = "AIBook — traductor de libros con IA local"
 authors = ["sorodriguezz"]
 edition = "2024"
