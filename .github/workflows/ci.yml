@@ -56,6 +56,26 @@ jobs:
         working-directory: engine
         run: uv run --locked --extra pdf pytest -q -rs -m real_ocr
 
+  # The release runs these same tests before building each installer; here they
+  # fail before a version number is spent.
+  engine-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: "3.12"
+          - os: windows-11-arm
+            python: cpython-3.12-windows-x86_64-none
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install ${{ matrix.python }}
+      - run: uv run --project engine --locked --extra pdf pytest -q -rs engine/tests
+
   app:
     strategy:
       fail-fast: false

@@ -333,7 +333,8 @@ async fn being_offline_is_a_plain_failure_that_can_be_retried() {
     let path = lab.epub("a.epub");
     lab.kindle.access().await.unwrap();
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap(); // dropped at once
-    let gmail = Gmail::with("client".into(), "".into(), [&format!("http://{closed}"); 3].map(|s| s.as_str()), Duration::from_secs(2), false);
+    // Windows takes about 2 s to refuse a connection; as in the app, that has to come before the overall limit.
+    let gmail = Gmail::with("client".into(), "".into(), [&format!("http://{closed}"); 3].map(|s| s.as_str()), Duration::from_secs(30), false);
     let offline = Kindle::with(Box::new(gmail), Box::new(lab.vault.clone()), lab.dir.join("data"));
     *offline.access.lock().unwrap() = Some(Access { token: "t".into(), until: Instant::now() + Duration::from_secs(900) });
     let request = || Request { path: path.clone(), edition: "original".into(), revision: String::new() };

@@ -19,7 +19,6 @@ import html
 import json
 import platform
 import re
-import resource
 import statistics
 import sys
 import tempfile
@@ -320,6 +319,8 @@ def main() -> None:
               f"  repeated {sum(r['repeated'] for r in group)}"
               f"  order {statistics.mean(r['order'] for r in group):.2f}"
               f"  p50 {percentile(times, .5):.2f}s  p95 {percentile(times, .95):.2f}s")
+    import resource  # not on Windows, where the tests import this file for its pages
+
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
     machine = {"platform": platform.platform(), "machine": platform.machine(), "python": platform.python_version(),
                "engine": getattr(ocr, "_weights", lambda: "reference")(), "peak_rss_mb": round(peak)}
