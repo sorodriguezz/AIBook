@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from "react";
+import ConsentDialog from "./components/ConsentDialog";
 import { t, useLang, type Key } from "./lib/i18n";
 import { applyTheme, useApp, type Route } from "./lib/store";
 import UpdateNotice from "./components/UpdateNotice";
@@ -92,6 +93,8 @@ export default function App() {
           <div className="px-2 text-[11px] leading-relaxed text-ink-3">{t("s.about")}</div>
         </div>
       </aside>
+
+      <ConsentDialog />
 
       {/* Window drag strip across the whole top edge; stays put while content scrolls. */}
       <div data-tauri-drag-region className="fixed inset-x-0 top-0 z-50 h-9" />

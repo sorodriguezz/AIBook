@@ -20,7 +20,41 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv python install 3.12
       - working-directory: engine
-        run: uv run pytest -q
+        run: uv run --locked pytest -q -rs
+
+  # The base job skips every PDF test when the extra is missing; this one may not.
+  engine-pdf:
+    runs-on: ubuntu-latest
+    env:
+      AIBOOK_REQUIRE_PDF: "1"
+      EPUBCHECK_VERSION: 5.2.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/babeldoc
+          key: babeldoc-assets-${{ hashFiles('engine/uv.lock') }}
+      - name: EPUBCheck
+        run: |
+          curl -fsSL -o epubcheck.zip "https://github.com/w3c/epubcheck/releases/download/v${EPUBCHECK_VERSION}/epubcheck-${EPUBCHECK_VERSION}.zip"
+          unzip -q epubcheck.zip -d "$RUNNER_TEMP"
+          echo "AIBOOK_EPUBCHECK=$RUNNER_TEMP/epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" >> "$GITHUB_ENV"
+      - working-directory: engine
+        run: uv sync --locked --extra pdf
+      - name: Required imports
+        working-directory: engine
+        run: uv run --locked --extra pdf python -m folio_engine --selfcheck
+      - name: Deterministic tests (simulated OCR scores and model)
+        working-directory: engine
+        run: uv run --locked --extra pdf pytest -q -rs -m "not real_ocr"
+      - name: Real recognition with the bundled weights
+        working-directory: engine
+        run: uv run --locked --extra pdf pytest -q -rs -m real_ocr
 
   app:
     strategy:
@@ -57,5 +91,9 @@ jobs:
         run: pnpm install --frozen-lockfile
       - working-directory: app
         run: pnpm build
+      - working-directory: app
+        run: pnpm test
       - working-directory: app/src-tauri
         run: cargo check --target ${{ matrix.target }}
+      - working-directory: app/src-tauri
+        run: cargo test --target ${{ matrix.target }}

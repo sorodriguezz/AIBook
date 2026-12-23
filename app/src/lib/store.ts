@@ -15,6 +15,8 @@ import type {
   InstalledModel,
   Job,
   ProgressEvent,
+  Provider,
+  ProviderId,
 } from "./types";
 
 const disk = new LazyStore("settings.json");
@@ -30,6 +32,9 @@ export interface Settings {
   quality: "fast" | "high" | "best";
   chosenQuant: Record<string, string>; // model id -> quant
   benchmarks: Record<string, Benchmark>; // "<model>:<quant>" -> result
+  backend: "local" | ProviderId; // where new books are translated
+  cliModels: Partial<Record<ProviderId, string>>; // empty: the program's default
+  maxRequests: number | null; // per book, for a provider's program
   keepAwake: boolean; // stop the computer from sleeping while translating
   notify: boolean; // system notification when a book finishes or needs attention
 }
@@ -45,6 +50,9 @@ const DEFAULTS: Settings = {
   quality: "best",
   chosenQuant: {},
   benchmarks: {},
+  backend: "local",
+  cliModels: {},
+  maxRequests: null,
   keepAwake: true,
   notify: true,
 };
@@ -71,6 +79,9 @@ interface AppState {
   downloads: Record<string, DownloadProgress>;
   partials: Record<string, number>;
   refreshInstalled: () => Promise<void>;
+
+  providers: Provider[];
+  refreshProviders: (again?: boolean) => Promise<void>;
 
   jobs: Record<string, Job>;
   progress: Record<string, ProgressEvent>;
@@ -115,6 +126,9 @@ export const useApp = create<AppState>((set, get) => ({
     }
     set({ installed, partials });
   },
+
+  providers: [],
+  refreshProviders: async (again = false) => set({ providers: await engine.providers(again) }),
 
   jobs: {},
   progress: {},
@@ -213,7 +227,8 @@ async function notifyJob(job: Job) {
   const body =
     job.status === "done" ? t("n.done") :
     job.status === "failed" ? t("n.failed") :
-    job.status === "awaiting_glossary" ? t("n.glossary") : null;
+    job.status === "awaiting_glossary" ? t("n.glossary") :
+    job.status === "paused" && job.stats?.error_code ? t("n.waiting") : null;
   if (!body) return;
   try {
     let ok = await isPermissionGranted();

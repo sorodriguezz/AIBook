@@ -65,16 +65,19 @@ export function Select({
   onChange,
   children,
   className = "",
+  label,
 }: {
   value: string;
   onChange: (v: string) => void;
   children: ReactNode;
   className?: string;
+  label?: string;
 }) {
   return (
     <div className={`relative ${className}`}>
       <select
         value={value}
+        aria-label={label}
         onChange={(e) => onChange(e.target.value)}
         className="h-10 w-full appearance-none rounded-xl border border-rule bg-card pl-3.5 pr-9 text-[13.5px] outline-none transition-colors hover:border-ink-3 focus:border-ink-2"
       >

@@ -55,7 +55,34 @@ def _table_overflow(words: list[tuple], cells: list, rect_type) -> int:
     return overflow
 
 
-def pdf(source: Path, target: Path, digital_pages: list[int], should_stop) -> list[dict]:
+def _repeats(page) -> Counter:
+    """How often each long passage appears on the page."""
+    texts = (" ".join(b[4].split()).casefold() for b in page.get_text("blocks") if b[6] == 0)
+    return Counter(t for t in texts if len(t) >= 40)
+
+
+def _changed_outside(before, after, masks: list[tuple]) -> bool:
+    """Whether a repainted scan differs from the original anywhere but where text was replaced."""
+    import numpy as np
+
+    def gray(page):
+        pix = page.get_pixmap(dpi=50, colorspace="gray", alpha=False)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.stride)[:, :pix.width].astype(np.int16)
+
+    a, b = gray(before), gray(after)
+    if a.shape != b.shape:
+        return True
+    different = abs(a - b) > 40
+    scale = 50 / 72
+    for x0, y0, x1, y1 in masks:
+        different[max(0, int((y0 - 4) * scale)):int((y1 + 4) * scale) + 1,
+                  max(0, int((x0 - 4) * scale)):int((x1 + 4) * scale) + 1] = False
+    return different.mean() > 0.001
+
+
+def pdf(source: Path, target: Path, digital_pages: list[int], should_stop,
+        painted: dict[int, list[tuple]] | None = None) -> list[dict]:
+    """`painted`: where translated text was drawn over a scan, by page, in displayed coordinates."""
     import pymupdf
 
     issues = []
@@ -69,6 +96,10 @@ def pdf(source: Path, target: Path, digital_pages: list[int], should_stop) -> li
             codes = []
             if abs(before.rect.width - after.rect.width) > 2 or abs(before.rect.height - after.rect.height) > 2:
                 codes.append("page_size")
+            if max(_repeats(after).values(), default=0) > max(_repeats(before).values(), default=1):
+                codes.append("duplicate_text")
+            if i not in digital and (painted or {}).get(i) and _changed_outside(before, after, painted[i]):
+                codes.append("outside_change")
             if i in digital:
                 if len(after.get_image_info()) < len(before.get_image_info()):
                     codes.append("image_count")

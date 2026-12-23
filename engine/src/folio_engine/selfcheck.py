@@ -26,6 +26,19 @@ MODULES = [
     "folio_engine.formats.ocr",
     "folio_engine.formats.convert",
     "folio_engine.formats.epub",
+    "folio_engine.formats.epub_check",
+    "folio_engine.formats.page_analysis",
+    "folio_engine.review",
+    "folio_engine.formats.optimize",
+    "folio_engine.formats.pdf_translator",
+    "folio_engine.llm.backends",
+    "folio_engine.llm.cli.adapters",
+    "folio_engine.llm.cli.client",
+    "folio_engine.llm.cli.process",
+    "folio_engine.reading",
+    "folio_engine.second_opinion",
+    "PIL.Image",
+    "cv2",
 ]
 
 

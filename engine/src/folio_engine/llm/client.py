@@ -9,15 +9,18 @@ from dataclasses import dataclass
 
 import httpx
 
+from .provider import Capabilities
+
 
 @dataclass
 class Completion:
     text: str
     prompt_tokens: int
     completion_tokens: int
-    prompt_seconds: float
-    gen_seconds: float
+    prompt_seconds: float | None  # None: the provider does not tell reading from writing
+    gen_seconds: float | None
     wall_seconds: float
+    estimated: bool = False  # the token counts are our own guess
 
 
 class LLMError(RuntimeError):
@@ -33,6 +36,11 @@ _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
 
 class LLMClient:
+    """llama-server, on this computer."""
+
+    capabilities = Capabilities(local=True, structured=True, context_tokens=None, context_known=True,
+                                exact_tokens=True, speed=True)
+
     def __init__(self, base_url: str, model: str = "local", on_use: Callable[[int], None] | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -57,6 +65,8 @@ class LLMClient:
         max_tokens: int = 4096,
         json_mode: bool = False,
         top_p: float = 0.9,
+        purpose: str = "",  # these two matter only when the text leaves the computer
+        part: int | None = None,
     ) -> Completion:
         body: dict = {
             "model": self.model,

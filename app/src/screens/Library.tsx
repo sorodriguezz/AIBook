@@ -2,6 +2,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { KindleButton } from "../components/SendToKindle";
 import { Button, Cover } from "../components/ui";
 import { engine, type LibraryBook } from "../lib/api";
 import { friendlyError } from "../lib/errors";
@@ -209,7 +210,7 @@ function BookSheet({
   onConvert: () => void;
 }) {
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector("[role=dialog]") && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
@@ -245,6 +246,7 @@ function BookSheet({
         <div className="mt-6 space-y-2">
           <Button variant="primary" className="w-full" onClick={onTranslate}>{t("lib.translate")}</Button>
           <Button className="w-full" onClick={onConvert}>{t("lib.convertTo", { f: other })}</Button>
+          <KindleButton path={book.path} className="w-full" />
           <div className="flex gap-2 pt-1">
             <Button variant="quiet" className="flex-1" onClick={() => openPath(book.path)}>{t("job.open")}</Button>
             <Button variant="quiet" className="flex-1" onClick={() => revealItemInDir(book.path)}>{t("job.reveal")}</Button>

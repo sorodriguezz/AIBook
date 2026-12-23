@@ -1,5 +1,6 @@
 mod downloads;
 mod hardware;
+mod kindle;
 mod power;
 mod sidecars;
 
@@ -35,6 +36,11 @@ pub fn run() {
         .manage(sidecars::Engine::default())
         .manage(power::Awake::default())
         .manage(Arc::new(downloads::Downloads::default()))
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            app.manage(Arc::new(kindle::Kindle::system(dir, &app.config().identifier)));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             catalog,
             hardware::hardware_info,
@@ -48,6 +54,14 @@ pub fn run() {
             downloads::pause_download,
             downloads::cancel_download,
             downloads::delete_model,
+            kindle::kindle_status,
+            kindle::kindle_configure,
+            kindle::kindle_connect,
+            kindle::kindle_cancel_connect,
+            kindle::kindle_disconnect,
+            kindle::kindle_prepare,
+            kindle::kindle_send,
+            kindle::kindle_attempts,
         ])
         .build(tauri::generate_context!())
         .expect("error while building AIBook");

@@ -2,14 +2,19 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useEffect, useState } from "react";
 import LiveActivity, { useJobActivity } from "../components/LiveActivity";
+import PageReview from "../components/PageReview";
+import ReadingPreview from "../components/ReadingPreview";
 import Reviewer from "../components/Reviewer";
+import { KindleButton } from "../components/SendToKindle";
 import { Bar, Button, Cover, LangPair } from "../components/ui";
+import ProviderPanel, { ProviderNote } from "../components/ProviderPanel";
 import { engine, native } from "../lib/api";
 import { friendlyError } from "../lib/errors";
 import { basename, clock, duration, finishTime, relative } from "../lib/format";
 import { t, type Key } from "../lib/i18n";
+import { askConsent, modelName, scopesFor } from "../lib/providers";
 import { queuePosition, useApp } from "../lib/store";
-import type { Job } from "../lib/types";
+import type { EpubReport, Job, LayoutIssue } from "../lib/types";
 import Glossary from "./Glossary";
 
 export default function JobView({ id }: { id: string }) {
@@ -19,7 +24,8 @@ export default function JobView({ id }: { id: string }) {
   // Immediate feedback while the engine stops; cleared when the status changes.
   const [action, setAction] = useState<"pause" | "cancel" | "resume" | "lighter" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [reviewing, setReviewing] = useState(false);
+  const [view, setView] = useState<"live" | "text" | "source" | "reading">("live");
+  const [region, setRegion] = useState<{ page: number; block: string } | null>(null);
   useEffect(() => setAction(null), [job?.status]);
   const activity = useJobActivity(id, !!job && job.status !== "done", job?.status === "running");
 
@@ -51,6 +57,8 @@ export default function JobView({ id }: { id: string }) {
     setAction(next);
     setActionError(null);
     try {
+      if (next === "resume" && job.options.kind === "cli"
+        && !(await askConsent(job.input_path, job.options.provider, scopesFor(job.quality)))) return setAction(null);
       if (next === "resume") await engine.resume(job.id);
       else if (next === "lighter") await engine.resumeLighter(job.id);
       else await engine[next](job.id);
@@ -80,8 +88,9 @@ export default function JobView({ id }: { id: string }) {
             <LangPair src={job.src} tgt={job.tgt} />
             <span>· {t(`cfg.quality.${job.quality}` as Key)}</span>
             {job.options.book_type === "technical" && <span>· {t("cfg.bookType.technical")}</span>}
-            <span>· {useApp.getState().catalog.find((m) => m.id === job.model_id)?.name ?? job.model_id}</span>
+            <span>· {modelName(job.options, job.model_id, useApp.getState().catalog.find((m) => m.id === job.model_id)?.name)}</span>
           </div>
+          <ProviderNote job={job} />
         </div>
       </div>
 
@@ -136,6 +145,8 @@ export default function JobView({ id }: { id: string }) {
             </div>
           )}
 
+          {job.status === "paused" && job.stats?.error_code && <ProviderPanel job={job} />}
+
           <div className="mt-6 flex gap-2">
             {job.status === "running" && (
               <Button disabled={!!action} onClick={() => void changeStatus("pause")}>
@@ -165,13 +176,20 @@ export default function JobView({ id }: { id: string }) {
 
           <div className="mt-8 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-rule pt-5">
             <div className="flex gap-1" role="group" aria-label={t("rv.title")}>
-              <Button variant={reviewing ? "quiet" : "ghost"} aria-pressed={!reviewing} onClick={() => setReviewing(false)}>{t("job.liveToggle")}</Button>
-              <Button variant={reviewing ? "ghost" : "quiet"} aria-pressed={reviewing} onClick={() => setReviewing(true)}>{t("job.review")}</Button>
+              {(["live", "text", ...(job.format === "pdf" ? ["source" as const] : []),
+                ...(!running && activity.data?.counts.translated ? ["reading" as const] : [])] as const).map((v) => (
+                <Button key={v} variant={view === v ? "ghost" : "quiet"} aria-pressed={view === v} onClick={() => setView(v)}>
+                  {t(v === "live" ? "job.liveToggle" : v === "text" ? "job.review" : v === "reading" ? "rd.tab" : "rv.source")}
+                </Button>
+              ))}
             </div>
             {!!activity.data?.counts.translated && <ExportButton job={job} partial />}
           </div>
           <div className="mt-5">
-            {reviewing ? <Reviewer job={job} /> : <LiveActivity job={job} activity={activity} />}
+            {view === "text" ? <Reviewer job={job} onFixSource={(at) => { setRegion(at); setView("source"); }} />
+              : view === "reading" && !running ? <ReadingPreview job={job} />
+              : view === "source" ? <PageReview jobId={job.id} jump={region} locked={job.status === "running"} />
+              : <LiveActivity job={job} activity={activity} />}
           </div>
         </section>
       )}
@@ -181,9 +199,10 @@ export default function JobView({ id }: { id: string }) {
 
 function Result({ job }: { job: Job }) {
   const elapsed = job.stats?.elapsed_seconds;
-  const [tab, setTab] = useState<"pages" | "text">(job.format === "pdf" ? "pages" : "text");
+  const [tab, setTab] = useState<"pages" | "text" | "source" | "reading">(job.format === "pdf" ? "pages" : "text");
   const [issuePage, setIssuePage] = useState<{ page: number } | null>(null);
-  const issues: { code: string; page?: number; count?: number }[] = job.stats.layout_issues ?? [];
+  const [region, setRegion] = useState<{ page: number; block: string } | null>(null);
+  const issues: LayoutIssue[] = job.stats.layout_issues ?? [];
   const [glossaryError, setGlossaryError] = useState<string | null>(null);
   const exportGlossary = async () => {
     setGlossaryError(null);
@@ -208,20 +227,27 @@ function Result({ job }: { job: Job }) {
       <div className="mt-5 flex flex-wrap gap-2">
         <Button variant="primary" onClick={() => job.output_path && openPath(job.output_path)}>{t("job.open")}</Button>
         <Button onClick={() => job.output_path && revealItemInDir(job.output_path)}>{t("job.reveal")}</Button>
+        {job.output_path && <KindleButton path={job.output_path} />}
         {job.quality !== "fast" && <Button variant="quiet" onClick={exportGlossary}>{t("job.exportGlossary")}</Button>}
       </div>
       {glossaryError && <div className="mt-4 rounded-xl bg-ribbon-soft px-4 py-3 text-[13px]">{glossaryError}</div>}
 
       <RebuildBanner job={job} />
+      {job.format === "pdf" && <ReflowEdition job={job} />}
 
       {!!issues.length && <details className="mt-6 rounded-xl border border-rule bg-ribbon-soft px-4 py-3" open>
         <summary className="cursor-pointer text-[13px] font-medium">{t("job.layoutReview", { n: issues.length })}</summary>
         <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-[13px] text-ink-2">
           {issues.map((issue, i) => <li key={i} className="flex items-center justify-between gap-2">
             <span>{t(`layout.${issue.code}` as Key, { n: issue.count ?? 0 })}</span>
+            <span className="flex shrink-0">
+            {!!issue.page && !!issue.block && <Button variant="quiet" onClick={() => { setRegion({ page: issue.page! - 1, block: issue.block! }); setTab("source"); }}>
+              {t("job.region")}
+            </Button>}
             {!!issue.page && <Button variant="quiet" onClick={() => { setIssuePage({ page: issue.page! - 1 }); setTab("pages"); }}>
               {t("job.page", { n: issue.page })} →
             </Button>}
+            </span>
           </li>)}
         </ul>
       </details>}
@@ -229,21 +255,22 @@ function Result({ job }: { job: Job }) {
       <div className="mt-12">
         <div className="mb-4 flex items-center gap-4">
           <div className="eyebrow">{t("rv.title")}</div>
-          {job.format === "pdf" && (
             <div className="flex rounded-full bg-paper-2 p-1">
-              {(["pages", "text"] as const).map((k) => (
+              {(job.format === "pdf" ? (["pages", "text", "source", "reading"] as const) : (["text", "reading"] as const)).map((k) => (
                 <button
                   key={k}
                   onClick={() => setTab(k)}
                   className={`rounded-full px-3 py-1 text-[12px] transition-colors ${tab === k ? "bg-card text-ink shadow-[0_1px_2px_rgba(0,0,0,.08)]" : "text-ink-2"}`}
                 >
-                  {t(k === "pages" ? "rv.pages" : "rv.text")}
+                  {t(k === "pages" ? "rv.pages" : k === "text" ? "rv.text" : k === "reading" ? "rd.tab" : "rv.source")}
                 </button>
               ))}
             </div>
-          )}
         </div>
-        {tab === "pages" ? <PdfCompare job={job} jump={issuePage} /> : <Reviewer job={job} />}
+        {tab === "pages" ? <PdfCompare job={job} jump={issuePage} />
+          : tab === "source" ? <PageReview jobId={job.id} jump={region} />
+          : tab === "reading" ? <ReadingPreview job={job} />
+          : <Reviewer job={job} onFixSource={(at) => { setRegion(at); setTab("source"); }} />}
       </div>
     </section>
   );
@@ -252,7 +279,17 @@ function Result({ job }: { job: Job }) {
 /** After corrections, the file on disk is stale until the book is rebuilt. */
 function RebuildBanner({ job }: { job: Job }) {
   const ev = useApp((s) => s.exports[job.id]);
-  const mine = ev && !ev.path.includes(` — ${t("ex.partialLabel")}`);
+  const [error, setError] = useState<string | null>(null);
+  if (job.stats?.needs_translation) {
+    return (
+      <div className="rise mt-6 flex flex-wrap items-center gap-4 rounded-xl border border-rule bg-card px-4 py-3 text-[13px]">
+        <span className="flex-1 text-ink-2">{t("rv.needsTranslation")}</span>
+        <Button variant="primary" onClick={() => engine.resume(job.id).catch((e) => setError(friendlyError(e)))}>{t("rv.translateChanged")}</Button>
+        {error && <p role="alert" className="w-full text-ribbon">{error}</p>}
+      </div>
+    );
+  }
+  const mine = ev && !ev.path.endsWith(".epub") === (job.format === "pdf") && !ev.path.includes(` — ${t("ex.partialLabel")}`);
   const running = mine && ev.state === "running";
   if (!job.stats?.dirty && !(mine && (running || ev.state === "failed" || Date.now() / 1000 - ev.at < 8))) return null;
   return (
@@ -264,6 +301,63 @@ function RebuildBanner({ job }: { job: Job }) {
       </span>
       {job.stats?.dirty && !running && (
         <Button variant="primary" onClick={() => engine.exportBook(job.id).catch(() => {})}>{t("rv.rebuild")}</Button>
+      )}
+    </div>
+  );
+}
+
+/** A PDF's reflowable edition, built from the stored translation without reading the PDF again. */
+function ReflowEdition({ job }: { job: Job }) {
+  const ev = useApp((s) => s.exports[job.id]);
+  const [error, setError] = useState<string | null>(null);
+  const [report, setReport] = useState<EpubReport | "checking" | null>(null);
+  const mine = ev?.path.endsWith(".epub") ? ev : null;
+  const path: string | undefined = job.stats?.epub_path;
+  const stale = !!path && (job.stats.epub_revision ?? 0) !== (job.stats.edit_revision ?? 0);
+  const build = async () => {
+    setError(null);
+    setReport(null);
+    try {
+      await engine.exportBook(job.id, undefined, true);
+    } catch (e) {
+      setError(friendlyError(e));
+    }
+  };
+  const check = async () => {
+    setReport("checking");
+    setError(null);
+    try {
+      setReport(await engine.checkEpub(path!));
+    } catch (e) {
+      setReport(null);
+      setError(friendlyError(e));
+    }
+  };
+  return (
+    <div className="mt-4 rounded-xl border border-rule px-4 py-3 text-[13px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium">{t("ep.title")}</div>
+          <div className="mt-0.5 text-[12px] text-ink-3">{t(stale ? "ep.stale" : "ep.hint")}</div>
+        </div>
+        {path && <>
+          <Button variant="quiet" onClick={() => openPath(path)}>{t("job.open")}</Button>
+          <Button variant="quiet" onClick={() => revealItemInDir(path)}>{t("job.reveal")}</Button>
+          <KindleButton path={path} variant="quiet" />
+          <Button variant="quiet" disabled={report === "checking"} onClick={check}>{t(report === "checking" ? "ep.checking" : "ep.check")}</Button>
+        </>}
+        <Button disabled={ev?.state === "running" || !!job.stats?.needs_translation} onClick={build}>
+          {mine?.state === "running" ? <span className="breathe">{t("ex.running", { p: Math.round(mine.progress * 100) })}</span>
+            : t(path ? "ep.rebuild" : "ep.build")}
+        </Button>
+      </div>
+      {mine?.state === "failed" && <p role="alert" className="mt-2 text-ribbon">{friendlyError(new Error(mine.error ?? ""), mine.error_code)}</p>}
+      {error && <p role="alert" className="mt-2 text-ribbon">{error}</p>}
+      {report && report !== "checking" && (
+        <div role="status" className="mt-2 text-[12.5px] text-ink-2">
+          {t(report.valid ? (report.tool === "epubcheck" ? "ep.valid" : "ep.validBasic") : "ep.invalid")}
+          {!report.valid && <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">{report.messages.map((m, i) => <li key={i}>{m.message}</li>)}</ul>}
+        </div>
       )}
     </div>
   );
@@ -291,6 +385,7 @@ function ExportButton({ job, partial }: { job: Job; partial?: boolean }) {
           {t("ex.done", { f: basename(ev.path) })}
         </button>
       )}
+      {ev?.state === "done" && <KindleButton path={ev.path} variant="quiet" />}
       {!!ev?.layout_issues?.length && ev.state === "done" && <span className="text-[12.5px] text-ribbon">{t("job.layoutReview", { n: ev.layout_issues.length })}</span>}
       {ev?.state === "failed" && <span className="text-[12.5px] text-ribbon">{friendlyError(new Error(ev.error ?? ""), ev.error_code)}</span>}
       {error && <span className="text-[12.5px] text-ribbon">{error}</span>}

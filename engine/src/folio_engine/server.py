@@ -5,18 +5,24 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Discriminator, Field, Tag
 
-from . import benchmark, editing, glossary, jobs, langs, sample
+from . import benchmark, editing, glossary, jobs, langs, reading, review, sample, second_opinion
 from .exports import Exporter
 from .conversions import Conversions
 from .library import Library, import_books
 from .errors import UserError
+from .formats import epub_check, optimize
+from .formats.page_analysis import PageAnalysis
+from .llm import backends
+from .llm.cli import client as cli
+from .llm.cli import process as cli_process
+from .llm.cli.adapters import ADAPTERS, MODEL_RE
 from .llm.server_manager import LlamaServerManager, ServerConfig
 from .store import Store
 
@@ -37,6 +43,7 @@ class State:
     conversions: Conversions
     exporter: Exporter
     sampling: bool = False
+    previewing: asyncio.Lock  # one book is laid out at a time
 
 
 state = State()
@@ -45,6 +52,7 @@ state = State()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state.store = Store(DATA_DIR / "folio.db")
+    state.previewing = asyncio.Lock()
     state.llm = LlamaServerManager()
     state.bus = jobs.EventBus()
     state.runner = jobs.JobRunner(state.store, state.llm, state.bus, DATA_DIR)
@@ -58,6 +66,7 @@ async def lifespan(app: FastAPI):
     yield
     watchdog.cancel()
     unloader.cancel()
+    cli_process.kill_all()
     await state.llm.stop()
 
 
@@ -102,6 +111,7 @@ async def _exit_with_parent() -> None:
         await asyncio.sleep(2)
         if not _pid_alive(parent):
             log.warning("parent process %d is gone; shutting down", parent)
+            cli_process.kill_all()
             await state.llm.stop()
             os._exit(0)
 
@@ -153,6 +163,7 @@ def auth(x_folio_token: str = Header(default="")) -> None:
 
 
 class ModelSpec(BaseModel):
+    kind: Literal["local"] = "local"
     model_path: str
     ctx_size: int = Field(default=16384, ge=2048, le=262144)
     gpu_layers: int = Field(default=999, ge=0, le=999)
@@ -161,6 +172,34 @@ class ModelSpec(BaseModel):
     batch_size: int | None = Field(default=None, ge=32, le=2048)
     micro_batch_size: int | None = Field(default=None, ge=32, le=512)
     kv_cache: Literal["f16", "q8_0", "q4_0"] | None = None
+
+
+class CliSpec(BaseModel):
+    """A provider's own program. Only names from our list; never a path, a command or a flag."""
+    kind: Literal["cli"]
+    provider: Literal["codex", "claude", "gemini-api", "gemini"]
+    model: str | None = Field(default=None, pattern=MODEL_RE)
+    context_tokens: int | None = Field(default=None, ge=8192, le=2_000_000)
+    max_requests: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_tokens: int | None = Field(default=None, ge=1000, le=10_000_000_000)
+
+
+def _kind(value) -> str:
+    """Requests from before providers existed have no kind: they are local."""
+    return (value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)) or "local"
+
+
+ModelConfig = Annotated[Annotated[ModelSpec, Tag("local")] | Annotated[CliSpec, Tag("cli")], Discriminator(_kind)]
+
+
+class ConsentReq(BaseModel):
+    path: str
+    provider: Literal["codex", "claude", "gemini-api", "gemini"]
+    scopes: list[Literal["sample", "analysis", "translation", "review", "retranslate", "second_opinion"]] = Field(min_length=1)
+
+
+class ProbeReq(BaseModel):
+    model: str | None = Field(default=None, pattern=MODEL_RE)
 
 
 class InspectReq(BaseModel):
@@ -172,19 +211,35 @@ class BookSettings(BaseModel):
     src: str
     tgt: str
     quality: Literal["fast", "high", "best"] = "best"
-    model: ModelSpec
+    model: ModelConfig
     honorifics: Literal["adapt", "keep"] = "adapt"
     glossary_seed: dict | None = None  # from glossary.read or another job's bible
     book_type: Literal["literary", "technical"] = "literary"
     low_memory: bool = False
     review_scope: Literal["full", "flagged"] = "full"
+    draft_id: str | None = None  # pages reviewed before translating
 
 
 class CreateJob(BookSettings):
-    model_id: str
+    model_id: str = ""  # of the catalogue; a provider's is made here
     review_glossary: bool = False
     output_dir: str | None = None
     benchmark: dict | None = None
+
+
+class DraftReq(BaseModel):
+    path: str
+    src: str
+    tgt: str
+
+
+class PageAction(BaseModel):
+    action: Literal["text", "accept", "keep", "use", "move", "merge", "split", "retry", "undo"]
+    block: str | None = None
+    blocks: list[str] | None = None
+    text: str | None = Field(default=None, max_length=20000)
+    at: int | None = None
+    to: int | None = None
 
 
 class SegmentEdit(BaseModel):
@@ -197,8 +252,23 @@ class Retranslate(BaseModel):
     instruction: str = ""
 
 
+class SelectionReq(BaseModel):
+    seg_ids: list[str] = Field(min_length=1, max_length=second_opinion.MOST)
+
+
+class SecondOpinionReq(SelectionReq):
+    digest: str  # of what the person was shown
+    model: ModelConfig
+
+
+class ProposalReq(BaseModel):
+    seg_id: str
+    accept: bool
+
+
 class ExportReq(BaseModel):
     partial_label: str | None = None  # set → a separate "partial" file
+    as_epub: bool = False  # a PDF's reflowable edition, from the stored translation
 
 
 class PathReq(BaseModel):
@@ -249,22 +319,123 @@ async def create_job(req: CreateJob) -> dict:
     if not Path(req.path).is_file():
         raise UserError("file_not_found", "file not found", 404)
     fmt = jobs.detect_format(Path(req.path))
+    if isinstance(req.model, CliSpec):
+        backends.require_consent(state.store, Path(req.path), req.model.provider, backends.scopes_for(req.quality))
     info = await asyncio.to_thread(jobs.inspect, Path(req.path))
     if state.sampling:
         raise UserError("model_busy", "a book sample is using the model", 409)
-    job = state.store.create_job(
+    fields = dict(
         input_path=req.path, format=fmt, title=info.get("title"), src=req.src, tgt=req.tgt,
-        quality=req.quality, model_id=req.model_id,
+        quality=req.quality, model_id=_model_id(req.model, req.model_id),
         options={
             **req.model.model_dump(exclude_none=True), "honorifics": req.honorifics,
             "review_glossary": req.review_glossary, "output_dir": req.output_dir,
             "benchmark": req.benchmark, "cover": info.get("cover"),
             "glossary_seed": req.glossary_seed, "book_type": req.book_type,
-            "low_memory": req.low_memory, "review_scope": req.review_scope,
+            "low_memory": req.low_memory and req.model.kind == "local", "review_scope": req.review_scope,
         },
     )
+    job = review.adopt(state.store, req.draft_id, fields) if req.draft_id else state.store.create_job(**fields)
     await state.runner.enqueue(job["id"])
     return _public(state.store.get_job(job["id"]))
+
+
+def _model_id(model: ModelSpec | CliSpec, local_id: str) -> str:
+    return local_id if isinstance(model, ModelSpec) else f"{model.provider}:{model.model or 'default'}"
+
+
+# ---- providers -----------------------------------------------------------------
+
+@app.get("/providers", dependencies=[Depends(auth)])
+async def providers(refresh: bool = False) -> list[dict]:
+    """The programs found here and what is known of them. Sends nothing and spends nothing."""
+    return list(await asyncio.gather(*(cli.status(p, refresh) for p in ADAPTERS)))
+
+
+PROBE = "The old lighthouse keeper counted 12 ships before breakfast."
+
+
+@app.post("/providers/{provider}/probe", dependencies=[Depends(auth)])
+async def probe_provider(provider: str, req: ProbeReq) -> dict:
+    """One real request with a sentence of ours, only when the person asks: it may use their quota."""
+    if provider not in ADAPTERS:
+        raise HTTPException(404, "unknown provider")
+    program, support = await cli.locate(provider)
+    client = cli.CliClient(ADAPTERS[provider], program, support, req.model, allow=lambda _: None, timeout=120,
+                           on_outcome=lambda e: cli.note(provider, e))
+    comp = await client.chat([{"role": "system", "content": "You translate into Spanish. Output only the translation."},
+                              {"role": "user", "content": PROBE}], purpose="probe")
+    return {"status": await cli.status(provider), "text": comp.text[:400], "seconds": round(comp.wall_seconds, 1),
+            "prompt_tokens": comp.prompt_tokens, "completion_tokens": comp.completion_tokens, "estimated": comp.estimated}
+
+
+@app.get("/consents", dependencies=[Depends(auth)])
+async def consents(path: str, provider: str) -> list[str]:
+    return sorted(state.store.consent(backends.book_stamp(Path(path)), provider))
+
+
+@app.post("/consents", dependencies=[Depends(auth)])
+async def give_consent(req: ConsentReq) -> list[str]:
+    book = backends.book_stamp(Path(req.path))
+    state.store.give_consent(book, req.provider, list(req.scopes))
+    return sorted(state.store.consent(book, req.provider))
+
+
+@app.delete("/consents", dependencies=[Depends(auth)])
+async def withdraw_consent(path: str, provider: str) -> dict:
+    state.store.withdraw_consent(backends.book_stamp(Path(path)), provider)
+    return {"ok": True}
+
+
+# ---- page review ---------------------------------------------------------------
+
+@app.post("/drafts", dependencies=[Depends(auth)])
+async def create_draft(req: DraftReq) -> dict:
+    langs.validate_pair(req.src, req.tgt)
+    job = review.draft(state.store, Path(req.path), req.src, req.tgt)
+    return await review.overview(state.store, job)
+
+
+@app.get("/jobs/{job_id}/pages", dependencies=[Depends(auth)])
+async def job_pages(job_id: str) -> dict:
+    return await review.overview(state.store, _pdf_job(job_id))
+
+
+@app.get("/jobs/{job_id}/issues", dependencies=[Depends(auth)])
+async def job_issues(job_id: str) -> list[dict]:
+    return review.issues(state.store, _pdf_job(job_id))
+
+
+@app.get("/jobs/{job_id}/pages/{n}", dependencies=[Depends(auth)])
+async def job_page(job_id: str, n: int) -> dict:
+    return await review.page(state.store, _pdf_job(job_id), n)
+
+
+@app.post("/jobs/{job_id}/pages/{n}/recognize", dependencies=[Depends(auth)])
+async def recognize_again(job_id: str, n: int) -> dict:
+    return await review.page(state.store, _unlocked(job_id), n, refresh=True)
+
+
+@app.post("/jobs/{job_id}/pages/{n}", dependencies=[Depends(auth)])
+async def correct_page(job_id: str, n: int, req: PageAction) -> dict:
+    out = await review.correct(state.store, _unlocked(job_id), n, req.action, req.block, text=req.text,
+                               blocks=req.blocks, at=req.at, to=req.to)
+    if _job_or_404(job_id)["status"] != review.DRAFT:  # drafts are not in anyone's list
+        await state.runner.publish_job(job_id)
+    return out
+
+
+def _pdf_job(job_id: str) -> dict:
+    job = _job_or_404(job_id)
+    if job["format"] != "pdf":
+        raise UserError("unsupported_format", "page review is for PDF files")
+    return job
+
+
+def _unlocked(job_id: str) -> dict:
+    if state.runner.current == job_id:
+        raise UserError("source_locked", "pause the translation to correct its source text", 409)
+    return _pdf_job(job_id)
 
 
 @app.post("/sample", dependencies=[Depends(auth)])
@@ -272,14 +443,28 @@ async def book_sample(req: BookSettings) -> dict:
     langs.validate_pair(req.src, req.tgt)
     if req.glossary_seed:
         glossary.check_pair(req.glossary_seed, req.src, req.tgt)
+    local = req.model.kind == "local"
+    options = {**req.model.model_dump(exclude_none=True), "low_memory": req.low_memory}
+    path = Path(req.path)
+    backend = backends.choose(state.llm, state.store, options, path, **({} if local else {"scope": "sample"}))
+
+    draft = state.store.get_job(req.draft_id) if req.draft_id else None
+    if draft and (draft["input_path"] != req.path or draft["src"] != req.src):
+        draft = None
+    reviewed = {a["page"]: PageAnalysis.from_dict(a) for a in state.store.page_analyses(draft["id"])} if draft else None
+
+    async def run() -> dict:
+        return await sample.run(path, state.llm, backend, req.src, req.tgt, req.quality, req.book_type, req.honorifics,
+                                req.glossary_seed, req.review_scope, req.low_memory, reviewed)
+
+    if not local:  # nothing here uses this computer's model, so nobody has to wait for it
+        backends.require_consent(state.store, path, req.model.provider, ["sample"])
+        return await run()
     if _llm_busy():
         raise UserError("model_busy", "the model is busy", 409)
     state.sampling = True
     try:
-        options = {**req.model.model_dump(exclude_none=True), "low_memory": req.low_memory}
-        return await sample.run(Path(req.path), state.llm, ServerConfig.from_options(options),
-                                req.src, req.tgt, req.quality, req.book_type, req.honorifics,
-                                req.glossary_seed, req.review_scope, req.low_memory)
+        return await run()
     finally:
         try:
             await state.llm.stop()
@@ -289,7 +474,7 @@ async def book_sample(req: BookSettings) -> dict:
 
 @app.get("/jobs", dependencies=[Depends(auth)])
 async def list_jobs() -> list[dict]:
-    return [_public(j) for j in state.store.list_jobs()]
+    return [_public(j) for j in state.store.list_jobs() if j["status"] != review.DRAFT]
 
 
 @app.get("/jobs/{job_id}", dependencies=[Depends(auth)])
@@ -305,20 +490,33 @@ async def pause(job_id: str) -> dict:
 
 
 @app.post("/jobs/{job_id}/resume", dependencies=[Depends(auth)])
-async def resume(job_id: str, req: ModelSpec | None = None, lighter: bool = False) -> dict:
+async def resume(job_id: str, req: ModelConfig | None = None, lighter: bool = False, model_id: str = "") -> dict:
+    """Continue. With a model, continue with that one: a change of provider is always the person's decision."""
     job = _job_or_404(job_id)
-    if job["status"] in ("running", "queued", "done"):
+    # A finished book can run again when its source text was corrected: only what changed is translated.
+    redo = job["status"] == "done" and job["stats"].get("needs_translation")
+    if job["status"] in ("running", "queued", review.DRAFT) or job["status"] == "done" and not redo:
         return {"ok": True}
     if state.sampling:
         raise UserError("model_busy", "a book sample is using the model", 409)
     opts = dict(job["options"])
-    if req:  # permit locating a moved model without replacing this job's settings
+    fields = {}
+    if isinstance(req, ModelSpec) and backends.is_local(opts):  # a moved model file; the other settings stay
         opts["model_path"] = req.model_path
-    if lighter:
+        if model_id:
+            fields["model_id"] = model_id
+    elif req:
+        if isinstance(req, CliSpec):
+            backends.require_consent(state.store, Path(job["input_path"]), req.provider, backends.scopes_for(job["quality"]))
+        for key in (*ModelSpec.model_fields, *CliSpec.model_fields, "benchmark", "low_memory"):
+            opts.pop(key, None)
+        opts.update(req.model_dump(exclude_none=True))
+        fields["model_id"] = _model_id(req, model_id or Path(getattr(req, "model_path", "")).stem)
+    if lighter and backends.is_local(opts):
         opts.update(low_memory=True, cache_ram_mb=0,
                     batch_size=min(opts.get("batch_size") or 2048, 256),
                     micro_batch_size=min(opts.get("micro_batch_size") or 512, 64))
-    state.store.update_job(job_id, options=opts)
+    state.store.update_job(job_id, options=opts, **fields)
     await state.runner.enqueue(job_id)
     return {"ok": True}
 
@@ -336,6 +534,7 @@ async def delete(job_id: str) -> dict:
     if state.runner.current == job_id:
         raise UserError("job_running", "job is running", 409)
     state.store.delete_job(job_id)
+    await asyncio.to_thread(reading.forget, job_id, DATA_DIR)
     return {"ok": True}
 
 
@@ -351,7 +550,8 @@ async def put_bible(job_id: str, bible: dict) -> dict:
         raise UserError("model_busy", "a book sample is using the model", 409)
     if state.runner.current == job_id:
         raise UserError("glossary_locked", "cannot edit the glossary while translating; pause first", 409)
-    state.store.update_job(job_id, bible=bible)
+    stats = {k: v for k, v in job["stats"].items() if k != "bible_stale"}
+    state.store.update_job(job_id, bible=bible, stats=stats)
     if job["status"] == "awaiting_glossary":
         await state.runner.enqueue(job_id)
     return {"ok": True}
@@ -379,19 +579,82 @@ async def activity(job_id: str) -> dict:
 async def edit_segment(job_id: str, req: SegmentEdit) -> dict:
     job = _job_or_404(job_id)
     row = editing.save(state.store, job, req.seg_id, req.text)
-    stats = job["stats"]
-    state.store.update_job(job_id, stats={**stats, "dirty": True, "edit_revision": stats.get("edit_revision", 0) + 1})
-    await state.runner.publish_job(job_id)
+    await _edited(job_id)
     return {k: row[k] for k in ("seg_id", "kind", "chapter", "source", "draft", "final", "flags", "edited")}
 
 
 @app.post("/jobs/{job_id}/segment/retranslate", dependencies=[Depends(auth)])
 async def retranslate_segment(job_id: str, req: Retranslate) -> dict:
-    if state.sampling:
-        raise UserError("model_busy", "a book sample is using the model", 409)
     job = _job_or_404(job_id)
+    if state.sampling and backends.is_local(job["options"]):
+        raise UserError("model_busy", "a book sample is using the model", 409)
     current = state.store.get_job(state.runner.current) if state.runner.current else None
     return await editing.retranslate(state.store, state.llm, current, job, req.seg_id, req.instruction)
+
+
+@app.get("/jobs/{job_id}/doubts", dependencies=[Depends(auth)])
+async def job_doubts(job_id: str) -> list[dict]:
+    return await asyncio.to_thread(second_opinion.doubts, state.store, _job_or_404(job_id))
+
+
+@app.post("/jobs/{job_id}/second-opinion/preview", dependencies=[Depends(auth)])
+async def preview_second_opinion(job_id: str, req: SelectionReq) -> dict:
+    """What would be sent, word for word. Sends nothing."""
+    return second_opinion.prepare(state.store, _job_or_404(job_id), req.seg_ids)
+
+
+@app.post("/jobs/{job_id}/second-opinion", dependencies=[Depends(auth)])
+async def ask_second_opinion(job_id: str, req: SecondOpinionReq) -> list[dict]:
+    job = _job_or_404(job_id)
+    options = req.model.model_dump(exclude_none=True)
+    path = Path(job["input_path"])
+    local = backends.is_local(options)
+    # What it spends is added to the book's, except while the book itself is being translated and counting.
+    counted = None if state.runner.current == job_id else job_id
+    backend = backends.choose(state.llm, state.store, options, path,
+                              **({} if local else {"scope": "second_opinion", "job_id": counted}))
+
+    async def ask() -> list[dict]:
+        return await second_opinion.ask(state.store, job, backend, second_opinion.model_id(options), req.seg_ids, req.digest)
+
+    if not local:
+        backends.require_consent(state.store, path, req.model.provider, ["second_opinion"])
+        return await ask()
+    if _llm_busy():
+        raise UserError("model_busy", "the model is busy", 409)
+    state.sampling = True
+    try:
+        return await ask()
+    finally:
+        state.sampling = False
+
+
+@app.post("/jobs/{job_id}/proposal", dependencies=[Depends(auth)])
+async def settle_proposal(job_id: str, req: ProposalReq) -> dict:
+    row = second_opinion.settle(state.store, _job_or_404(job_id), req.seg_id, req.accept)
+    if req.accept:
+        await _edited(job_id)
+    return {k: row[k] for k in ("seg_id", "kind", "chapter", "source", "draft", "final", "flags", "edited")}
+
+
+async def _edited(job_id: str) -> None:
+    stats = _job_or_404(job_id)["stats"]
+    state.store.update_job(job_id, stats={**stats, "dirty": True, "edit_revision": stats.get("edit_revision", 0) + 1})
+    await state.runner.publish_job(job_id)
+
+
+@app.get("/jobs/{job_id}/preview", dependencies=[Depends(auth)])
+async def preview_book(job_id: str) -> dict:
+    """The EPUB as it would be exported now: chapters, what to check, and where each page of the PDF went."""
+    job = _job_or_404(job_id)
+    async with state.previewing:
+        return await asyncio.to_thread(reading.build, state.store, job, DATA_DIR)
+
+
+@app.get("/jobs/{job_id}/preview/{mark}/{n}", dependencies=[Depends(auth)])
+async def preview_chapter(job_id: str, mark: str, n: int) -> dict:
+    _job_or_404(job_id)
+    return {"html": await asyncio.to_thread(reading.chapter, job_id, DATA_DIR, mark, n)}
 
 
 @app.post("/jobs/{job_id}/export", dependencies=[Depends(auth)])
@@ -399,7 +662,15 @@ async def export(job_id: str, req: ExportReq) -> dict:
     job = _job_or_404(job_id)
     if not req.partial_label and job["status"] != "done":
         raise UserError("export_unfinished", "the translation is not finished", 409)
-    return {"path": str(await state.exporter.start(job, req.partial_label))}
+    return {"path": str(await state.exporter.start(job, req.partial_label, req.as_epub))}
+
+
+@app.post("/epub/check", dependencies=[Depends(auth)])
+async def check_epub(req: PathReq) -> dict:
+    path = Path(req.path)
+    if path.suffix.lower() != ".epub" or not path.is_file():
+        raise UserError("file_not_found", "EPUB not found", 404)
+    return await asyncio.to_thread(epub_check.run, path)
 
 
 @app.post("/jobs/{job_id}/glossary/export", dependencies=[Depends(auth)])
@@ -434,7 +705,7 @@ async def page_image(job_id: str, n: int, which: Literal["source", "output"], to
         with pymupdf.open(path) as doc:
             if not 0 <= n < doc.page_count:
                 raise HTTPException(404, "page out of range")
-            return doc[n].get_pixmap(dpi=110).tobytes("png")
+            return doc[n].get_pixmap(dpi=110).tobytes("png")  # the coordinates of regions are relative to this image
 
     return Response(await asyncio.to_thread(render), media_type="image/png")
 
@@ -489,6 +760,19 @@ async def list_conversions() -> list[dict]:
     return state.conversions.list()
 
 
+@app.get("/conversions/{cid}/view")
+async def conversion_view(cid: str, n: int, which: Literal["source", "output"], token: str = Query(default="")) -> Response:
+    """The same page or picture before and after optimising (token in query: used by <img>)."""
+    if TOKEN and token != TOKEN:
+        raise HTTPException(401, "bad token")
+    job = state.conversions.get(cid)
+    path = Path(job["input_path" if which == "source" else "output_path"])
+    if not path.is_file():
+        raise UserError("file_not_found", "file not found", 404)
+    data, kind = await asyncio.to_thread(optimize.view, path, n)
+    return Response(data, media_type=kind)
+
+
 @app.post("/conversions/{cid}/cancel", dependencies=[Depends(auth)])
 async def cancel_conversion(cid: str) -> dict:
     state.conversions.cancel(cid)
@@ -532,6 +816,7 @@ async def llm_stop() -> dict:
 async def shutdown() -> dict:
     """Stop llama-server and exit. Used before app exit and before installing updates,
     so no orphaned model server keeps files locked."""
+    cli_process.kill_all()
     await state.llm.stop()
 
     async def _exit() -> None:

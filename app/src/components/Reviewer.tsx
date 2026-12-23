@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { engine } from "../lib/api";
 import { friendlyError } from "../lib/errors";
 import { t } from "../lib/i18n";
-import type { Job, Segment, SegmentCounts } from "../lib/types";
+import { askConsent } from "../lib/providers";
+import type { Doubt, Job, Segment, SegmentCounts } from "../lib/types";
+import SecondOpinion from "./SecondOpinion";
 import { Button } from "./ui";
 
 const PAGE = 40;
@@ -11,8 +13,13 @@ const MARKUP = /⟦\/?\d+\/?⟧|<\/?[A-Za-z][^<>]{0,40}>|\{v\d+\}/g;
 export const plain = (s: string | null) => (s ?? "").replace(MARKUP, "");
 
 /** Paragraph-by-paragraph review: filter, search, edit, ask the model for another version. */
-export default function Reviewer({ job, onEdited }: { job: Job; onEdited?: () => void }) {
-  const [filter, setFilter] = useState<"all" | "flagged">("all");
+export default function Reviewer({ job, onEdited, onFixSource }: {
+  job: Job;
+  onEdited?: () => void;
+  onFixSource?: (at: { page: number; block: string }) => void;
+}) {
+  const [filter, setFilter] = useState<"all" | "flagged" | "doubts">("all");
+  const [doubts, setDoubts] = useState<Doubt[]>([]);
   const [query, setQuery] = useState("");
   const [q, setQ] = useState("");
   const [items, setItems] = useState<Segment[]>([]);
@@ -27,8 +34,12 @@ export default function Reviewer({ job, onEdited }: { job: Job; onEdited?: () =>
     return () => clearTimeout(h);
   }, [query]);
   useEffect(() => setOffset(0), [filter, q]);
+  // Edits here change what is in doubt.
+  const edited = job.stats?.edit_revision;
+  useEffect(() => { engine.doubts(job.id).then(setDoubts).catch(() => {}); }, [job.id, job.status, edited]);
 
   useEffect(() => {
+    if (filter === "doubts") return;
     let alive = true;
     setLoading(true);
     engine.segments(job.id, { offset, limit: PAGE, flagged: filter === "flagged", q }).then((page) => {
@@ -57,24 +68,25 @@ export default function Reviewer({ job, onEdited }: { job: Job; onEdited?: () =>
     <div>
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <div className="flex rounded-full bg-paper-2 p-1">
-          {(["all", "flagged"] as const).map((f) => (
+          {(["all", "flagged", ...(doubts.length || filter === "doubts" ? ["doubts" as const] : [])] as const).map((f) => (
             <button
               key={f}
               onClick={() => setFilter(f)}
               className={`rounded-full px-3.5 py-1.5 text-[12.5px] transition-colors ${filter === f ? "bg-card text-ink shadow-[0_1px_2px_rgba(0,0,0,.08)]" : "text-ink-2"}`}
             >
-              {f === "all" ? t("rv.all") : t("rv.flagged", { n: counts?.flagged ?? 0 })}
+              {f === "all" ? t("rv.all") : f === "flagged" ? t("rv.flagged", { n: counts?.flagged ?? 0 }) : t("so.tab", { n: doubts.length })}
             </button>
           ))}
         </div>
-        <input
+        {filter !== "doubts" && <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t("rv.search")}
           className="h-9 min-w-[200px] flex-1 rounded-full border border-rule bg-card px-4 text-[13px] outline-none transition-colors placeholder:text-ink-3 focus:border-ink-3"
-        />
+        />}
         {counts && counts.edited > 0 && <span className="text-[12px] text-ink-3">{t("rv.edited", { n: counts.edited })}</span>}
       </div>
+      {filter === "doubts" ? <SecondOpinion job={job} doubts={doubts} onDoubts={setDoubts} onEdited={onEdited} onFixSource={onFixSource} /> : <>
       <p className="mb-3 text-[12px] text-ink-3">{t("rv.hint")}</p>
 
       <div className="border-t border-rule">
@@ -90,6 +102,7 @@ export default function Reviewer({ job, onEdited }: { job: Job; onEdited?: () =>
       {items.length < total && (
         <Button className="mt-6" disabled={loading} onClick={() => setOffset(items.length)}>{t("rv.more")}</Button>
       )}
+      </>}
     </div>
   );
 }
@@ -143,11 +156,13 @@ function Editor({ job, seg, onClose, onSaved }: { job: Job; seg: Segment; onClos
     setBusy("model");
     setError(null);
     try {
+      if (job.options.kind === "cli" && !(await askConsent(job.input_path, job.options.provider, ["retranslate"]))) return;
       setProposal(await engine.retranslate(job.id, seg.seg_id, instruction));
     } catch (e) {
       setError(friendlyError(e));
+    } finally {
+      setBusy(null);
     }
-    setBusy(null);
   };
 
   return (
@@ -206,7 +221,7 @@ function Editor({ job, seg, onClose, onSaved }: { job: Job; seg: Segment; onClos
 function flagText(flags: string): string {
   try {
     const list = JSON.parse(flags);
-    return Array.isArray(list) ? list.join("; ") : String(list);
+    return Array.isArray(list) ? list.map((f: string) => (f === "shared_edit" || f === "source_changed" ? t(`flag.${f}`) : f)).join("; ") : String(list);
   } catch {
     return flags;
   }

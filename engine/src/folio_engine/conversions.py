@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .errors import UserError
 from .eta import ProgressRateEta
-from .formats import convert
+from .formats import convert, optimize
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +48,12 @@ class Conversions:
         d["options"] = json.loads(d["options"] or "{}")
         return d
 
+    def get(self, cid: str) -> dict:
+        job = self._get(cid)
+        if not job:
+            raise UserError("file_not_found", "conversion not found", 404)
+        return job
+
     def list(self) -> list[dict]:
         rows = self._db.execute(f"SELECT id FROM conversions ORDER BY created_at DESC LIMIT 100").fetchall()
         return [self._get(r[0]) for r in rows]
@@ -67,13 +73,14 @@ class Conversions:
     # ---- api ----
     async def create(self, path: Path, target: str, options: dict, out_dir: Path | None, title: str) -> dict:
         src = path.suffix.lower()[1:]
-        if src not in ("pdf", "epub") or target not in ("pdf", "epub") or src == target:
+        if src not in ("pdf", "epub") or target not in ("pdf", "epub") or (src == target) != bool(options.get("optimize")):
             raise UserError("unsupported_format", "convert between PDF and EPUB only")
         if not path.is_file():
             raise UserError("file_not_found", "file not found", 404)
         now = time.time()
         cid = uuid.uuid4().hex[:12]
-        out = convert.output_name(path, target, out_dir or path.parent)
+        name = path.with_stem(f"{path.stem} ({options.get('label') or 'optimized'})") if options.get("optimize") else path
+        out = convert.output_name(name, target, out_dir or path.parent)
         with self._lock:
             self._db.execute(f"INSERT INTO conversions ({','.join(FIELDS)}) VALUES ({','.join('?' * len(FIELDS))})",
                              (cid, str(path), str(out), target, json.dumps(options), "queued", 0.0, None, None,
@@ -134,7 +141,9 @@ class Conversions:
 
         stop = lambda: cid in self._cancel  # noqa: E731
         src, out, opts = Path(job["input_path"]), Path(job["output_path"]), job["options"]
-        if job["target"] == "pdf":
+        if opts.get("optimize"):
+            fn = lambda: optimize.run(src, out, progress, stop)  # noqa: E731
+        elif job["target"] == "pdf":
             fn = lambda: convert.epub_to_pdf(src, out, page=opts.get("page", "a5"),  # noqa: E731
                                              font_size=float(opts.get("font_size", 11)),
                                              margin_mm=float(opts.get("margin_mm", 16)),

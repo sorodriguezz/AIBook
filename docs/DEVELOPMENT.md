@@ -20,8 +20,19 @@ Cada segmento pasa validadores (marcadores de formato, números, proporción de 
 
 **Formato**:
 - **EPUB**: solo cambian los nodos de texto. El formato inline viaja como marcadores `⟦1⟧…⟦/1⟧` y se reconstruye. CSS, imágenes y fuentes se copian byte a byte.
-- **PDF**: BabelDOC reconstruye cada página desde una representación intermedia, y la biblia se le inyecta como system prompt y glosario.
-- **Escaneados**: OCR (RapidOCR) → traducción → se repinta sobre el fondo original.
+- **PDF**: cada página se clasifica (`page_analysis.py`) como digital, escaneada, mixta o vacía. BabelDOC reconstruye las digitales desde una representación intermedia, y la biblia se le inyecta como system prompt y glosario. Cada aparición de un párrafo tiene su propio identificador, así dos textos iguales se editan por separado.
+- **Escaneados y mixtos**: OCR (RapidOCR) por regiones → traducción → se repinta sobre el fondo original. En una página mixta cada texto sigue una sola vía. El texto reconocido se puede corregir antes o después de traducir (`review.py`); solo se vuelve a traducir lo que cambió.
+- **EPUB ajustable desde PDF**: se arma con el texto ordenado y la traducción guardada (`convert.translated_epub`), sin releer el PDF traducido.
+
+**Dónde se traduce** (`llm/backends.py`): el modelo local por omisión o, con permiso, el programa de un proveedor. Contratos, aislamiento y riesgos en [PROVIDERS.md](PROVIDERS.md).
+
+**Segunda opinión** (`second_opinion.py`): elige pasajes con un problema concreto, devuelve el texto exacto que se enviaría junto con su huella, y solo envía si la huella coincide. Las propuestas se guardan aparte y nunca sustituyen lo que una persona escribió.
+
+**Vista de lectura** (`reading.py`): construye el EPUB como lo haría la exportación y entrega cada capítulo como HTML inerte, con una lista cerrada de elementos, sin scripts, formularios ni direcciones externas. La interfaz lo muestra en un marco con `sandbox` sin scripts y con su propia CSP.
+
+**Seguridad de la ventana**: la CSP de `tauri.conf.json` solo permite recursos propios y `127.0.0.1`. `style-src` queda fuera de los nonces de Tauri porque la vista de lectura necesita estilos incrustados. React no puede lanzar programas: solo existen los comandos de `lib.rs`.
+
+**Entrega a Kindle** (`app/src-tauri/src/kindle/`): ver [KINDLE.md](KINDLE.md).
 
 **ETA**: se planifica en tokens leídos y generados. Las velocidades reales se aprenden con medias móviles exponenciales y se recalculan en cada petición. Las descargas usan la misma idea: media móvil de la velocidad, reanudación con HTTP Range y verificación sha256.
 
@@ -37,6 +48,16 @@ cd ../app && pnpm install && pnpm tauri dev
 
 En desarrollo la app usa `uv run` si encuentra `uv` en el `PATH`. También puede usar un entorno del proyecto ya preparado con `uv sync --extra pdf`, en `engine/.venv` o en la ruta configurada con `UV_PROJECT_ENVIRONMENT`.
 
+Pruebas:
+
+```bash
+(cd engine && AIBOOK_REQUIRE_PDF=1 uv run --locked --extra pdf pytest -q -rs)   # nada puede saltarse
+(cd app && pnpm test && pnpm build)
+(cd app/src-tauri && cargo test)
+```
+
+Las pruebas de PDF usan BabelDOC de verdad y un modelo que marca el texto en lugar de traducirlo. Las puntuaciones de OCR simuladas no dicen nada sobre la precisión de RapidOCR: para eso están `pytest -m real_ocr` y `scripts/ocr_benchmark.py` ([resultados](BENCHMARK.md)). Para validar con EPUBCheck, instala Java y define `AIBOOK_EPUBCHECK` con la ruta de `epubcheck.jar`; sin él se usa una comprobación propia más básica.
+
 El instalador incluye el motor congelado con PyInstaller y `llama-server`. AIBook los busca en los recursos de la instalación. Para generar un instalador desde el repositorio, usa `tauri.release.json` después de preparar esos recursos.
 
 Prueba de punta a punta con un modelo real:
@@ -51,7 +72,7 @@ uv run --project engine python scripts/e2e_smoke.py ruta/al/modelo.gguf
 
 ## Releases y actualizaciones
 
-- **`ci.yml`**: en cada PR y en cada push a `main`, ejecuta los tests del motor y compila la app en las 3 plataformas.
+- **`ci.yml`**: en cada PR y en cada push a `main`, ejecuta los tests del motor (con y sin PDF), los de la interfaz y los de Rust, y compila la app en las 3 plataformas.
 - **`release.yml`**: al subir una versión nueva a `main`, crea su tag `vX.Y.Z` y compila en runners nativos (`macos-14`, `windows-latest`, `windows-11-arm`). Descarga llama.cpp, congela el motor y comprueba que arranca, empaqueta, **firma** las actualizaciones y publica la Release de GitHub con los instaladores y `latest.json`.
 - **En la app**: comprueba si hay versión nueva al abrir y cada 6 h. Si la hay, muestra un aviso en la barra lateral con el progreso y el tiempo restante de la descarga. Antes de instalar detiene el motor y `llama-server`, verifica la firma ed25519 y se reinicia. Si hay una traducción en curso, espera a que termine.
 

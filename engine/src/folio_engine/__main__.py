@@ -28,6 +28,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         stream=sys.stderr)
 
+    # Its warnings quote paragraphs of the book.
+    logging.getLogger("babeldoc").setLevel(logging.ERROR)
+
     import uvicorn
 
     from .server import app

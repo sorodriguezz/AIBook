@@ -196,6 +196,8 @@ fn spawn(app: &AppHandle) -> Result<Running, String> {
     cmd.args(["--port", "0"])
         .env("FOLIO_TOKEN", &token)
         .env("FOLIO_DATA_DIR", &data_dir)
+        .env_remove("AIBOOK_GOOGLE_CLIENT_ID")
+        .env_remove("AIBOOK_GOOGLE_CLIENT_SECRET")
         .env("FOLIO_PARENT_PID", std::process::id().to_string())
         .stdout(Stdio::piped())
         .stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null));

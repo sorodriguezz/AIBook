@@ -14,6 +14,7 @@ PDF → EPUB has two modes:
 import html
 import re
 import statistics
+import time
 import uuid
 import zipfile
 from collections import Counter
@@ -25,7 +26,7 @@ from ..errors import UserError
 from ..langs import LANGUAGES
 from ..translate import langdetect
 from ..translate.booktype import MONO_FONT_RE
-from . import ocr, pdf_text
+from . import ocr, page_analysis, pdf_text
 
 Progress = Callable[[float, str], None]  # (fraction 0..1, detail)
 ShouldStop = Callable[[], bool]
@@ -120,12 +121,14 @@ class Para:
     size: float = 0.0
     page: int = 0
     ends_sentence: bool = True
+    edge: str = ""  # OCR text at the top or bottom of the page: maybe a running header
 
 
 @dataclass
 class Chapter:
     title: str
     items: list[str] = field(default_factory=list)
+    pages: list[int] = field(default_factory=list)  # where each item came from
 
 
 _END_RE = re.compile(r"[.!?…:;»”\"’)\]]\s*$")
@@ -142,6 +145,7 @@ def pdf_to_epub_reflow(src: Path, out: Path, lang: str | None = None,
     paras: list[Para] = []
     images: list[tuple[str, bytes]] = []
     font_maps: dict[int, dict[int, str]] = {}
+    ocr_pages = 0
     with pymupdf.open(src) as doc:
         meta = doc.metadata or {}
         title = meta.get("title") or src.stem
@@ -153,12 +157,14 @@ def pdf_to_epub_reflow(src: Path, out: Path, lang: str | None = None,
         for i, page in enumerate(doc):
             if should_stop():
                 raise Cancelled()
-            if ocr.is_scanned(page, page.get_text()):
-                items = _ocr_paras(page, i, lang or "en")
-                if not items:
-                    items = [_raster_figure(page, i, images)]
-            else:
+            analysis = page_analysis.analyze(page, lang or "en") if ocr.is_scanned(page) else None
+            if analysis is None:
                 items = _page_paras(page, i, body_size, heading_sizes, furniture, images, font_maps)
+            else:
+                ocr_pages += 1
+                native = (_page_items(page, i, body_size, heading_sizes, furniture, images, font_maps,
+                                      analysis.readable) if analysis.kind == "mixed" else [])
+                items = _ocr_paras(page, i, analysis, lang or "en", images, native)
             paras.extend(items)
             on_progress(0.9 * (i + 1) / doc.page_count, f"{i + 1}/{doc.page_count}")
         cover = None
@@ -169,20 +175,160 @@ def pdf_to_epub_reflow(src: Path, out: Path, lang: str | None = None,
 
     if should_stop():
         raise Cancelled()
+    repeated = Counter(p.edge for p in paras if p.edge)
+    paras = [p for p in paras if not p.edge or repeated[p.edge] < max(3, ocr_pages * 0.2)]
     if not paras:
         raise UserError("pdf_no_text", "no content to convert in this PDF")
+    _assemble(out, paras, images, title, meta.get("author") or "", lang, bookmarks, cover)
+    on_progress(1.0, "")
+    return out
+
+
+def _assemble(out: Path, paras: list[Para], images, title: str, author: str, lang: str | None,
+              bookmarks: dict[int, str], cover: str | None, places: dict[int, tuple[int, int]] | None = None) -> None:
+    """`places` receives, for each page, the chapter and the element where it starts."""
     paras = _join_across_pages(paras, bookmarks)
     chapters = _split_chapters(paras, title, bookmarks)
-
     pages: list[tuple[str, str]] = []
     nav: list[tuple[str, str]] = []
     for n, ch in enumerate(chapters, 1):
         path = f"text/ch{n:03d}.xhtml"
         pages.append((path, _xhtml(ch.title, "\n".join(ch.items), lang=lang)))
         nav.append((ch.title, path))
-    _write_epub(out, title, meta.get("author") or "", pages, images, nav, cover=cover, lang=lang, css=REFLOW_CSS)
+        for i, page in enumerate(ch.pages if places is not None else ()):
+            places.setdefault(page, (n - 1, i))
+    _write_epub(out, title, author, pages, images, nav, cover=cover, lang=lang, css=REFLOW_CSS)
+
+
+@dataclass
+class Placed:
+    """A stored translation and where its original sits, in displayed page points."""
+    rect: tuple
+    text: str
+    label: str = ""
+    size: float | None = None
+    source: str = ""
+
+
+def translated_epub(src: Path, out: Path, title: str, tgt: str, pages: dict[int, list[Placed]],
+                    analysis: Callable[[int], "page_analysis.PageAnalysis | None"],
+                    translated: Callable[[ocr.Block], str | None], bookmarks: dict[int, str] | None = None,
+                    places: dict[int, tuple[int, int]] | None = None,
+                    on_progress: Progress = lambda f, d: None, should_stop: ShouldStop = lambda: False) -> Path:
+    """A reflowable book from the stored translation of a PDF, without reading the repainted PDF again.
+
+    `pages` holds the digital paragraphs, `analysis` the recognised regions of
+    pages that needed OCR and `translated` their text. Whatever has no
+    translation keeps the original, and what is not text stays as a picture.
+    """
+    import pymupdf
+
+    paras: list[Para] = []
+    images: list[tuple[str, bytes]] = []
+    font_maps: dict[int, dict[int, str]] = {}
+    with pymupdf.open(src) as doc:
+        meta = doc.metadata or {}
+        marks = {page - 1: name for level, name, page in doc.get_toc() if level == 1 and page > 0}
+        furniture, body = _running_furniture(doc), _body_font_size(doc)
+        sizes = _heading_sizes(doc, body)
+        for i, page in enumerate(doc):
+            if should_stop():
+                raise Cancelled()
+            regions = analysis(i)
+            items = []
+            if regions is None or regions.kind == "mixed":
+                original = _page_items(page, i, body, sizes, furniture, images, font_maps,
+                                       regions.readable if regions else ())
+                items = _replace_text(page, i, original, pages.get(i, []), sizes, furniture)
+            if regions is not None:
+                for b in regions.readable:
+                    b.corrected = translated(b) or b.text(False)
+                items = _ocr_paras(page, i, regions, tgt, images, items)
+            else:
+                items = _in_order(page, items)
+            if i in marks:  # the translated heading of the page names its chapter
+                heading = next((p.text for p in items if p.kind.startswith("h")), None)
+                marks[i] = heading or marks[i]
+            paras.extend(items)
+            on_progress(0.95 * (i + 1) / doc.page_count, f"{i + 1}/{doc.page_count}")
+        pix = doc[0].get_pixmap(dpi=110)
+        images.insert(0, ("images/cover.jpg", pix.tobytes("jpeg", jpg_quality=88)))
+    if not paras:
+        raise UserError("pdf_no_text", "no content to convert in this PDF")
+    _assemble(out, paras, images, title, meta.get("author") or "", tgt, {**marks, **(bookmarks or {})}, "images/cover.jpg", places)
     on_progress(1.0, "")
     return out
+
+
+# BabelDOC's inline markup in stored paragraphs. Its styles are positions in the
+# original's formatting, not something an e-reader understands.
+_MARKUP = re.compile(r"</?[A-Za-z][^<>]{0,40}>|\{v?\d+\}")
+
+
+def _replace_text(page, index: int, original: list[tuple], placed: list[Placed], sizes, furniture) -> list[tuple]:
+    """Put translations where their originals were; originals nobody translated stay."""
+    import pymupdf
+
+    to_page = page.derotation_matrix
+    placed = [(pymupdf.Rect(p.rect) * to_page, p) for p in placed]
+    links = _links(page)
+    used: set[int] = set()
+    out = []
+
+    def inside(rect) -> list[int]:
+        rect = pymupdf.Rect(rect)
+        return [n for n, (r, _) in enumerate(placed) if (r.tl + r.br) / 2 in rect]
+
+    for rect, para in original:
+        if para.kind == "table":
+            hits = inside(rect)
+            used.update(hits)
+            items = [(rect, _translated_table(page, index, rect, [placed[n] for n in hits]) or para)]
+            out += items
+            continue
+        if para.kind == "img" or para.kind == "pre":
+            out.append((rect, para))
+            used.update(inside(rect) if para.kind == "pre" else ())
+            continue
+        box = pymupdf.Rect(rect)
+        area = max(1.0, box.get_area())
+        covered = sum(max(0.0, (box & r).get_area()) for r, _ in placed if not (box & r).is_empty)
+        if covered < 0.4 * area:
+            out.append((rect, para))  # left out by the translator: numbers, codes, or still pending
+    for n, (rect, p) in enumerate(placed):
+        text = " ".join(pdf_text.xml_text(_MARKUP.sub("", p.text)).split())
+        if n in used or not text or _furniture_key(_MARKUP.sub("", p.source)) in furniture:
+            continue
+        level = next((k for k, size in enumerate(sizes, 1) if p.size and abs(round(p.size) - size) <= 0.5), None)
+        if p.label == "title" and not level:
+            level = min(3, len(sizes) + 1)
+        kind = f"h{level}" if level and len(text) <= 160 else "p"
+        body = html.escape(text)
+        for r, uri in links:  # the exact words are unknown after translating; the paragraph keeps the address
+            if (r.tl + r.br) / 2 in rect:
+                body += f' <a href="{html.escape(uri)}">[↗]</a>'
+        out.append((tuple(rect), Para(kind, body, text=text, page=index, ends_sentence=bool(_END_RE.search(text)))))
+    return out
+
+
+def _translated_table(page, index: int, rect, placed: list[tuple]) -> Para | None:
+    import pymupdf
+
+    table = next((t for t in page.find_tables(strategy="lines_strict").tables
+                  if (pymupdf.Rect(t.bbox) & pymupdf.Rect(rect)).get_area() > 0.9 * pymupdf.Rect(rect).get_area()), None)
+    if table is None:
+        return None
+    rows = []
+    for r, row in enumerate(table.rows):
+        cells = []
+        for cell in row.cells:
+            box = pymupdf.Rect(cell) if cell else None
+            inside = [_MARKUP.sub("", p.text) for rc, p in placed if box and (rc.tl + rc.br) / 2 in box]
+            text = " ".join(inside) if inside else (page.get_text(clip=box) if box else "")
+            tag = "th" if r == 0 else "td"
+            cells.append(f"<{tag}>{html.escape(pdf_text.xml_text(' '.join(text.split())))}</{tag}>")
+        rows.append(f"<tr>{''.join(cells)}</tr>")
+    return Para("table", f"<table>{''.join(rows)}</table>", page=index)
 
 
 REFLOW_CSS = """
@@ -259,6 +405,23 @@ def _furniture_key(text: str) -> str:
     return re.sub(r"\d+", "#", " ".join(pdf_text.xml_text(text).lower().split()))
 
 
+def _links(page) -> list[tuple]:
+    """Web and mail links of a page, as (rectangle, address)."""
+    import pymupdf
+
+    return [(pymupdf.Rect(ln["from"]), ln["uri"]) for ln in page.get_links()
+            if ln.get("uri", "").lower().startswith(("http://", "https://", "mailto:"))]
+
+
+def _mark_links(blocks: list[dict], links: list[tuple]) -> None:
+    import pymupdf
+
+    for span in (s for b in blocks for ln in b.get("lines", []) for s in ln["spans"]) if links else ():
+        box = pymupdf.Rect(span["bbox"])
+        span["uri"] = next((uri for r, uri in links if not box.is_empty
+                            and (r & box).get_area() > 0.6 * box.get_area()), None)
+
+
 def _span_html(span: dict) -> str:
     text = html.escape(span["text"])
     if not text.strip():
@@ -270,21 +433,27 @@ def _span_html(span: dict) -> str:
         text = f"<strong>{text}</strong>"
     if italic:
         text = f"<em>{text}</em>"
+    if flags & 1:  # a note's number is not part of the word before it
+        text = f"<sup>{text}</sup>"
+    if span.get("uri"):
+        text = f'<a href="{html.escape(span["uri"])}">{text}</a>'
     return text
 
 
-def _raster_figure(page, index, images, bbox=None) -> Para:
+def _raster_figure(page, index, images, bbox=None, clip=None, alt="") -> Para:
+    """`bbox` in page coordinates or `clip` as displayed; the whole page without either."""
     import pymupdf
 
-    clip = pymupdf.Rect(bbox) * page.rotation_matrix if bbox else None
-    pix = page.get_pixmap(clip=clip, dpi=144)
-    return _figure(index, images, pix.tobytes("png"), "png")
+    if bbox:
+        clip = pymupdf.Rect(bbox) * page.rotation_matrix
+    pix = page.get_pixmap(clip=clip, dpi=144 if not alt else 200)
+    return _figure(index, images, pix.tobytes("png"), "png", alt)
 
 
-def _figure(index, images, data, ext) -> Para:
+def _figure(index, images, data, ext, alt="") -> Para:
     name = f"images/i{len(images) + 1:04d}.{ext}"
     images.append((name, data))
-    return Para("img", f'<figure><img src="../{name}" alt=""/></figure>', page=index)
+    return Para("img", f'<figure><img src="../{name}" alt="{html.escape(pdf_text.xml_text(alt))}"/></figure>', page=index)
 
 
 def _line_text(line) -> str:
@@ -351,9 +520,22 @@ def _numbered_code(lines, body: float) -> str | None:
     return "\n".join(output)
 
 
-def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) -> list[Para]:
+def _in_order(page, items: list[tuple[tuple, Para]]) -> list[Para]:
+    """Paragraphs with their boxes (page coordinates), column by column when there are columns."""
+    return [p for _, p in ocr.reading_order(items, lambda it: it[0], lambda it: len(it[1].text))]
+
+
+def _page_paras(page, *args) -> list[Para]:
+    return _in_order(page, _page_items(page, *args))
+
+
+def _page_items(page, index, body, heading_sizes, furniture, images, font_maps, recognized=()) -> list[tuple[tuple, Para]]:
+    """`recognized`: OCR blocks of the page; the pictures they were read from are not repeated."""
+    import pymupdf
+
     h = page.rect.height
     blocks = pdf_text.page_blocks(page, font_maps)
+    _mark_links(blocks, _links(page))
     tables = []
     try:
         tables = list(page.find_tables(strategy="lines_strict").tables)
@@ -361,7 +543,7 @@ def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) 
         pass
     table_rects = [t.bbox for t in tables]
 
-    items: list[tuple[float, Para]] = []
+    items: list[tuple[tuple, Para]] = []
     text_lines = [line for block in blocks for line in block.get("lines", [])]
     for t in tables:
         lines = [line for line in text_lines if t.bbox[1] <= line["bbox"][1] < t.bbox[3]]
@@ -369,13 +551,13 @@ def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) 
         if not rows:
             continue
         if any("\ufffd" in cell for row in rows for cell in row):
-            items.append((t.bbox[1], _raster_figure(page, index, images, t.bbox)))
+            items.append((tuple(t.bbox), _raster_figure(page, index, images, t.bbox)))
             continue
         cells = "".join(
             "<tr>" + "".join(f"<{'th' if r == 0 else 'td'}>{html.escape(c or '')}</{'th' if r == 0 else 'td'}>"
                              for c in row) + "</tr>"
             for r, row in enumerate(rows))
-        items.append((t.bbox[1], Para("table", f"<table>{cells}</table>", page=index)))
+        items.append((tuple(t.bbox), Para("table", f"<table>{cells}</table>", page=index)))
 
     for b in blocks:
         x0, y0, x1, y1 = b["bbox"]
@@ -384,10 +566,13 @@ def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) 
         if b["type"] == 1:  # image
             if (x1 - x0) * (y1 - y0) < 40 * 40:
                 continue
+            area = pymupdf.Rect(b["bbox"]) * page.rotation_matrix
+            if any((pymupdf.Rect(r.rect).tl + pymupdf.Rect(r.rect).br) / 2 in area for r in recognized):
+                continue
             ext = b.get("ext", "png")
             figure = (_figure(index, images, b["image"], ext) if ext in ("jpeg", "jpg", "png", "gif")
                       else _raster_figure(page, index, images, b["bbox"]))
-            items.append((y0, figure))
+            items.append((tuple(b["bbox"]), figure))
             continue
         lines = [line for line in b.get("lines", []) if _line_text(line)]
         if not lines:
@@ -402,11 +587,10 @@ def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) 
         code = listing is not None or all(s["flags"] & 8 or MONO_FONT_RE.search(s["font"]) for s in spans)
         for group in [lines] if code else _paragraph_lines(lines, body):
             text = " ".join(_line_text(line) for line in group)
-            top = group[0]["bbox"][1]
+            bbox = (min(line["bbox"][0] for line in group), min(line["bbox"][1] for line in group),
+                    max(line["bbox"][2] for line in group), max(line["bbox"][3] for line in group))
             if "\ufffd" in text:
-                bbox = (min(line["bbox"][0] for line in group), min(line["bbox"][1] for line in group),
-                        max(line["bbox"][2] for line in group), max(line["bbox"][3] for line in group))
-                items.append((top, _raster_figure(page, index, images, bbox)))
+                items.append((bbox, _raster_figure(page, index, images, bbox)))
                 continue
             size = max(s["size"] for line in group for s in line["spans"])
             level = next((n for n, hs in enumerate(heading_sizes, 1) if abs(round(size) - hs) <= 0.5), None)
@@ -419,9 +603,8 @@ def _page_paras(page, index, body, heading_sizes, furniture, images, font_maps) 
                 para = Para(f"h{level}", _join_lines(group), text=text, page=index)
             else:
                 para = Para("p", _join_lines(group), text=text, page=index, ends_sentence=bool(_END_RE.search(text)))
-            items.append((top, para))
-    items.sort(key=lambda it: it[0])
-    return [p for _, p in items]
+            items.append((bbox, para))
+    return items
 
 
 def _join_lines(lines: list[dict]) -> str:
@@ -437,14 +620,32 @@ def _join_lines(lines: list[dict]) -> str:
     return " ".join(parts)
 
 
-def _ocr_paras(page, index: int, lang: str) -> list[Para]:
+def _ocr_paras(page, index: int, analysis, lang: str, images, native=()) -> list[Para]:
+    """Recognised text, with everything that could not be turned into text kept as a picture."""
+    import pymupdf
+
     cjk = lang in ("ja", "zh")
-    blocks = ocr.group_blocks(ocr.ocr_page(page, lang))
-    if not ocr.is_prose_page(blocks, cjk):
+    if not analysis.readable and not native:
         # Artwork or a title page: keep it as an image so nothing is lost.
-        return []
-    return [Para("p", html.escape(t), text=t, page=index, ends_sentence=bool(_END_RE.search(t)))
-            for b in blocks if (t := pdf_text.xml_text(b.text(cjk))).strip()]
+        return [] if analysis.kind == "empty" else [_raster_figure(page, index, images)]
+    items = [(tuple(pymupdf.Rect(box) * page.rotation_matrix), para) for box, para in native]
+    for b in analysis.blocks:
+        if b.origin == "native" or b.cls == "page_number":
+            continue
+        text = pdf_text.xml_text(b.text(cjk)).strip()
+        if b.keep:
+            if analysis.kind == "mixed" and "short_text" in b.reasons:
+                continue  # lettering inside a picture that is already there
+            r = pymupdf.Rect(b.rect) + (-3, -3, 3, 3)
+            items.append((b.rect, _raster_figure(page, index, images, clip=r & page.rect, alt=text or " ")))
+        elif text:
+            kind = {"heading": "h2"}.get(b.cls, "p")
+            edge = b.rect[3] < 0.08 * page.rect.height or b.rect[1] > 0.92 * page.rect.height
+            items.append((b.rect, Para(kind, html.escape(text), text=text, page=index,
+                                       ends_sentence=bool(_END_RE.search(text)),
+                                       edge=_furniture_key(text) if edge else "")))
+    # The analysis is already in reading order, which on a turned page is not top to bottom.
+    return _in_order(page, items) if native else [p for _, p in items]
 
 
 def _join_across_pages(paras: list[Para], bookmarks: dict[int, str]) -> list[Para]:
@@ -485,6 +686,7 @@ def _split_chapters(paras: list[Para], book_title: str, bookmarks: dict[int, str
                 chapters[-1].title = title
             start = p.page
         tag = {"img": None, "table": None}.get(p.kind, p.kind)
+        chapters[-1].pages.append(p.page)
         chapters[-1].items.append(p.html if tag is None else f"<{tag}>{p.html}</{tag}>")
     return [c for c in chapters if c.items]
 
@@ -513,8 +715,7 @@ def _write_epub(out: Path, title: str, author: str, pages: list[tuple[str, str]]
     manifest = ['<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
                 '<item id="css" href="style.css" media-type="text/css"/>']
     for k, (path, _) in enumerate(pages):
-        props = ' properties="rendition:layout-pre-paginated"' if fixed else ""
-        manifest.append(f'<item id="x{k}" href="{path}" media-type="application/xhtml+xml"{props}/>')
+        manifest.append(f'<item id="x{k}" href="{path}" media-type="application/xhtml+xml"/>')
     for k, (path, _) in enumerate(images):
         ext = path.rsplit(".", 1)[-1].lower()
         props = ' properties="cover-image"' if path == cover else ""
@@ -522,13 +723,15 @@ def _write_epub(out: Path, title: str, author: str, pages: list[tuple[str, str]]
     spine = "".join(f'<itemref idref="x{k}"/>' for k in range(len(pages)))
     fixed_meta = ('<meta property="rendition:layout">pre-paginated</meta>'
                   '<meta property="rendition:spread">auto</meta>') if fixed else ""
+    author = html.escape(pdf_text.xml_text(author)).strip()
+    creator = f"<dc:creator>{author}</dc:creator>" if author else ""  # an empty one is invalid
     opf = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
         '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
         f'<dc:identifier id="uid">{uid}</dc:identifier><dc:title>{html.escape(pdf_text.xml_text(title))}</dc:title>'
-        f'<dc:creator>{html.escape(pdf_text.xml_text(author))}</dc:creator><dc:language>{html.escape(lang or "und")}</dc:language>'
-        f'<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>{fixed_meta}'
+        f'{creator}<dc:language>{html.escape(lang or "und")}</dc:language>'
+        f'<meta property="dcterms:modified">{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}</meta>{fixed_meta}'
         f'</metadata><manifest>{"".join(manifest)}</manifest><spine>{spine}</spine></package>'
     )
     nav_items = "".join(f'<li><a href="{href}">{html.escape(pdf_text.xml_text(t))}</a></li>' for t, href in nav)

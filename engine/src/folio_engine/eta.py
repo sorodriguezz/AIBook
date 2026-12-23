@@ -54,6 +54,7 @@ class EtaTracker:
         gen_tokens: int,
         prompt_seconds: float,
         gen_seconds: float,
+        wall_seconds: float = 0,
     ) -> None:
         """Account for one finished request."""
         self.remaining.prompt = max(0.0, self.remaining.prompt - planned.prompt)
@@ -96,6 +97,41 @@ class EtaTracker:
             "prompt_tps": round(self.prompt_tps, 1),
             "gen_tps": round(self.gen_tps, 1),
         }
+
+
+class RequestEta(EtaTracker):
+    """For providers that only tell how long the whole request took.
+
+    Start-up, network and writing cannot be told apart, so there is no speed to
+    show: only how long each planned piece of work has been taking.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pace: float | None = None  # seconds per unit of planned work
+
+    @staticmethod
+    def _size(work: Work) -> float:
+        return work.gen + work.prompt / 20  # reading is the small part
+
+    def record(self, planned: Work, prompt_tokens: int, gen_tokens: int, prompt_seconds: float | None,
+               gen_seconds: float | None, wall_seconds: float = 0) -> None:
+        self.skip(planned)
+        if (size := self._size(planned)) > 0 and wall_seconds > 0:
+            pace = wall_seconds / size
+            self._pace = pace if self._pace is None else (1 - self.alpha) * self._pace + self.alpha * pace
+
+    def seconds_left(self) -> float | None:
+        return None if self._pace is None else self._size(self.remaining) * self._pace
+
+    def fraction_done(self) -> float:
+        total = self._size(self.total)
+        return max(0.0, min(1.0, 1 - self._size(self.remaining) / total)) if total > 0 else 0.0
+
+    def snapshot(self) -> dict:
+        left = self.seconds_left()
+        return {"eta_seconds": None if left is None else round(left), "elapsed_seconds": round(self.elapsed()),
+                "progress": round(self.fraction_done(), 4)}
 
 
 class ProgressRateEta:

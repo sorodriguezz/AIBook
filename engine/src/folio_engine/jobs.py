@@ -14,10 +14,12 @@ import httpx
 from . import langs
 from .errors import UserError
 from .eta import EtaTracker, ProgressRateEta
+from .llm import backends
 from .llm.client import LLMUnavailable
-from .llm.server_manager import LlamaServerManager, ServerConfig, memory_failure
+from .llm.provider import ProviderError
+from .llm.server_manager import LlamaServerManager, memory_failure
 from .store import Store
-from .translate.pipeline import Pipeline, Settings, Stopped, seeded_entries
+from .translate.pipeline import Pipeline, Stopped, seeded_entries
 from .translate.segments import Segment
 from .translate import langdetect, validators
 
@@ -103,6 +105,21 @@ def require_source(job: dict) -> str:
     return stamp
 
 
+async def pdf_routes(store: Store, job: dict, info: dict) -> tuple[list[int], list[int]]:
+    """(pages for BabelDOC, pages for OCR), fixed the first time a book is translated."""
+    from .formats import pdf
+
+    stats = (store.get_job(job["id"]) or job)["stats"]
+    if not (routes := stats.get("pdf_routes")):
+        if store.has_legacy_paragraphs(job["id"]):
+            digital, scanned = await asyncio.to_thread(pdf.legacy_routes, Path(job["input_path"]))
+        else:
+            digital, scanned = info["digital_pages"], sorted(info["scanned_pages"] + info["mixed_pages"])
+        routes = {"digital": digital, "ocr": scanned}
+        store.update_job(job["id"], stats={**stats, "pdf_routes": routes})
+    return routes["digital"], routes["ocr"]
+
+
 async def finish_file_operation(fn, *args):
     """Keep staged files open until a worker has stopped using them on pause."""
     task = asyncio.create_task(asyncio.to_thread(fn, *args))
@@ -181,9 +198,15 @@ class JobRunner:
             except asyncio.CancelledError:
                 state = "cancelled" if self.flags.get(job_id) == "cancel" else "paused"
                 self.store.update_job(job_id, status=state)
+            except ProviderError as e:
+                # Nothing is wrong with the book: it waits, with all its work, for the account or the person.
+                log.warning("job %s paused: %s", job_id, e.code)
+                stats = {**(self.store.get_job(job_id) or {}).get("stats", {}),
+                         "error_code": e.code, "error_params": e.params}
+                self.store.update_job(job_id, status="paused", error=e.message, stats=stats)
             except Exception as e:
                 log.error("job %s failed: %s", job_id, traceback.format_exc())
-                err = self._describe_failure(e)
+                err = self._describe_failure(e, backends.is_local(job["options"]))
                 stats = {**(self.store.get_job(job_id) or {}).get("stats", {}),
                          "error_code": err.code, "error_params": err.params}
                 self.store.update_job(job_id, status="failed", error=str(err), stats=stats)
@@ -193,7 +216,7 @@ class JobRunner:
                 self.flags.pop(job_id, None)
                 await self.publish_job(job_id)
 
-    def _describe_failure(self, e: Exception) -> UserError:
+    def _describe_failure(self, e: Exception, local: bool = True) -> UserError:
         """Turn a failure into something the user can act on.
 
         When llama-server dies mid-request (usually out of memory) the job only
@@ -201,7 +224,7 @@ class JobRunner:
         """
         if isinstance(e, UserError):
             return e
-        if self.llm.config is not None and not self.llm.running:
+        if local and self.llm.config is not None and not self.llm.running:
             tail = "\n".join(self.llm.log_tail[-15:])
             log.error("llama-server output before it stopped:\n%s", "\n".join(self.llm.log_tail[-60:]))
             code = "model_memory" if memory_failure(tail) else "model_crashed"
@@ -222,17 +245,21 @@ class JobRunner:
         opts = job["options"]
         stamp = require_source(job)
         job["stats"] = {**job["stats"], "source_stamp": stamp}
+        revision = job["stats"].get("edit_revision", 0)
         self.store.update_job(job_id, status="running", phase="preparing", stats=job["stats"])
         await self.publish_job(job_id)
-        eta = EtaTracker()
+        backend = backends.choose(self.llm, self.store, opts, Path(job["input_path"]), job_id=job_id)
+        if not backend.local:  # before reading a page: nothing should be prepared for a book that cannot be sent
+            backends.require_consent(self.store, backend.path, backend.provider, backends.scopes_for(job["quality"]))
+        eta = backend.eta()
         pdf_info = None
-        if opts.get("low_memory") and job["format"] == "pdf":
+        if backend.local and opts.get("low_memory") and job["format"] == "pdf":
             from .formats import pdf
 
             path = Path(job["input_path"])
             await self.llm.stop()
             pdf_info = await asyncio.to_thread(pdf.read_info, path)
-            scanned = pdf_info["scanned_pages"]
+            _, scanned = await pdf_routes(self.store, job, pdf_info)
             if scanned:
                 try:
                     for n, page in enumerate(scanned, 1):
@@ -240,19 +267,13 @@ class JobRunner:
                         await pdf.recognize_page(path, page, job["src"], self.store, job_id)
                 finally:
                     pdf.ocr.release_models()
-        await self._phase(job, "loading_model", eta)
-        config = ServerConfig.from_options(opts)
-        client = await self.llm.ensure(config)
-        bench = opts.get("benchmark") or {}
-        eta.seed(bench.get("prompt_tps"), bench.get("gen_tps"))
-        settings = Settings(job["src"], job["tgt"], job["quality"], opts.get("honorifics", "adapt"),
-                            opts.get("book_type", "literary"), opts.get("review_scope", "full"),
-                            config.ctx_size if config.ctx_size < 8192 else None)
+        await self._phase(job, "loading_model" if backend.local else "connecting", eta)
+        client = await backend.connect()
 
         async def emit(ev: dict) -> None:
             await self.bus.publish(ev)
 
-        pipe = Pipeline(client, self.store, job_id, settings, eta, emit, self._should_stop(job_id))
+        pipe = Pipeline(client, self.store, job_id, backend.settings(job), eta, emit, self._should_stop(job_id))
         pipe.bible = job["bible"]
         pipe.seed = opts.get("glossary_seed")
         out = output_path_for(job)
@@ -264,7 +285,8 @@ class JobRunner:
 
         stats = (self.store.get_job(job_id) or job)["stats"]
         self.store.update_job(job_id, status="done", phase="done", progress=1.0, output_path=str(out),
-                              stats={**stats, "elapsed_seconds": round(eta.elapsed()), "layout_issues": warnings})
+                              stats={**{k: v for k, v in stats.items() if k != "needs_translation"}, "dirty": stats.get("edit_revision", 0) != revision,
+                                     "elapsed_seconds": round(eta.elapsed()), "layout_issues": warnings})
         await self.bus.publish({"type": "progress", "job_id": job_id, "phase": "done", "detail": "",
                                 "progress": 1.0, "eta_seconds": 0, "elapsed_seconds": round(eta.elapsed())})
 
@@ -323,10 +345,11 @@ class JobRunner:
 
         path = Path(job["input_path"])
         info = info or await asyncio.to_thread(pdf.read_info, path)
-        scanned, digital = info["scanned_pages"], info["digital_pages"]
+        digital, scanned = await pdf_routes(self.store, job, info)
         if not (scanned or digital):
             raise UserError("pdf_no_text", "no readable text in this PDF")
         stop = self._should_stop(job["id"])
+        local = backends.is_local(job["options"])
 
         async def recognize(i: int):
             return await pdf.recognize_page(path, i, job["src"], self.store, job["id"])
@@ -352,6 +375,7 @@ class JobRunner:
 
         rate = ProgressRateEta()
         digital_share = len(digital) / (len(digital) + len(scanned))
+        cjk = job["src"] in ("ja", "zh")
 
         translated = False
 
@@ -383,7 +407,7 @@ class JobRunner:
                      "detail": detail, "detail_kind": kind, "progress": round(total, 4),
                      "eta_seconds": round(left) if left is not None else None,
                      "elapsed_seconds": round(time.monotonic() - rate.started_at),
-                     "gen_tps": await self.llm.generation_rate()}
+                     "gen_tps": await self.llm.generation_rate() if local else None}
             if event["gen_tps"]:
                 event["gen_tps"] = round(event["gen_tps"], 1)
             self.store.update_job(job["id"], phase=phase, progress=event["progress"])
@@ -392,51 +416,67 @@ class JobRunner:
         work = self.data_dir / "work" / job["id"]
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        def record(source: str, translation: str, page: int | None) -> None:
-            self.store.record_paragraph(job["id"], pdf.paragraph_id(source), page, source, translation)
+        def record(use: pdf.Occurrence, source: str, translation: str) -> None:
+            self.store.record_paragraph(job["id"], use.id, use.page, source, translation, place=use.place)
 
-        async def translate_scan(page: int, texts: list[str]) -> list[str | None]:
-            ids = [pdf.ocr_paragraph_id(page, i, text) for i, text in enumerate(texts)]
-            missing = [i for i, key in enumerate(ids) if key not in saved]
+        def stored(use: pdf.Occurrence, source: str) -> str | None:
+            return self.store.occurrence(job["id"], use.id, use.page, source, pdf.paragraph_key(source),
+                                         use.place)
+
+        async def translate_scan(page: int, blocks: list) -> list[str | None]:
+            texts = [b.text(cjk) for b in blocks]
+            rows = [self.store.segment(job["id"], b.id) for b in blocks]
+            # A draft made from text that was corrected later is stale; what a person wrote is not ours to discard.
+            result = [(row["final"] or row["draft"]) if row and (row["edited"] or row["source"] == text) else None
+                      for row, text in zip(rows, texts)]
+            missing = [i for i, text in enumerate(result) if not text]
             if missing:
-                translations = await pipe.translate_texts([texts[i] for i in missing])
-                for i, translation in zip(missing, translations):
+                for i, translation in zip(missing, await pipe.translate_texts([texts[i] for i in missing])):
                     issues = validators.validate(texts[i], translation, job["src"], job["tgt"])
-                    self.store.record_paragraph(job["id"], ids[i], page, texts[i], translation, flags=issues)
-                    saved[ids[i]] = translation
-            return [saved.get(key) for key in ids]
+                    self.store.record_paragraph(job["id"], blocks[i].id, page, texts[i], translation, flags=issues)
+                    result[i] = translation
+            return result
 
-        saved = self.store.translations(job["id"])
-        ocr_overflow: set[int] = set()
+        ocr_issues: list[dict] = []
+
+        def on_issue(code: str, page: int, block: str | None) -> None:
+            ocr_issues.append({"code": code, "page": page, **({"block": block} if block else {})})
+
         try:
             with tempfile.TemporaryDirectory(prefix=".aibook-", dir=out.parent) as staging:
                 target = Path(staging) / out.name
                 if digital:
                     produced = await pdf.translate_digital(
-                        path, work / "out", work / "tmp", job["src"], job["tgt"], pipe.bible, self.llm.base_url,
+                        path, work / "out", work / "tmp", job["src"], job["tgt"], pipe.bible,
+                        self.llm.base_url if local else pipe.client,
                         lambda s, f, c=None, n=None: on_progress(s, f, c, n, 0.0, digital_share), stop,
-                        pdf.ParagraphHooks(record=record), job["options"].get("book_type", "literary"), pages=digital)
-                    if not self.llm.running:
+                        pdf.ParagraphHooks(record=record, stored=stored), job["options"].get("book_type", "literary"), pages=digital)
+                    if local and not self.llm.running:
                         raise RuntimeError("model stopped while translating the PDF")
+                    self.store.finish_migration(job["id"])
                     shutil.move(produced, target)
                 else:
                     shutil.copyfile(path, target)
+                painted = {}
                 if scanned:
-                    changed = await pdf.translate_scanned_pages(
-                        target, scanned, job["src"], job["tgt"], translate_scan,
+                    painted = await pdf.translate_scanned_pages(
+                        target, scanned, job["tgt"], translate_scan,
                         lambda s, f, c=None, n=None: on_progress(s, f, c, n, digital_share, 1 - digital_share),
-                        stop, recognize, ocr_overflow.add)
-                    if not changed and not digital and not ocr_overflow:
+                        stop, recognize, on_issue)
+                    if not digital and ocr_issues and all(i["code"] == "ocr_failed" for i in ocr_issues) \
+                            and len(ocr_issues) == len(scanned):
+                        raise UserError("ocr_failed", "text recognition failed on every page", 500)
+                    if not painted and not digital and not ocr_issues:
                         raise UserError("pdf_no_text", "no readable text found by OCR")
-                if job["options"].get("low_memory"):
+                if local and job["options"].get("low_memory"):
                     await self.llm.stop()
                 await on_progress("checking_layout", 0.99)
-                issues = await finish_file_operation(layout_check.pdf, path, target, digital, stop)
+                issues = await finish_file_operation(layout_check.pdf, path, target, digital, stop, painted)
                 if stop():
                     raise Stopped()
                 require_source(job)
                 target.replace(out)
-                return issues + [{"code": "ocr_fit", "page": page} for page in sorted(ocr_overflow)]
+                return issues + ocr_issues
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

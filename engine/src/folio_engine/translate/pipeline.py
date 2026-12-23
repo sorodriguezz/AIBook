@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from .. import langs
 from ..eta import EtaTracker, Work
 from ..errors import UserError
-from ..llm.client import Completion, LLMClient, LLMError
+from ..llm.client import Completion, LLMError
+from ..llm.provider import LanguageModel
 from ..store import Store
 from . import placeholders, prompts, validators
 from .segments import Segment, _is_cjk_char, estimate_tokens
@@ -39,19 +40,24 @@ class Settings:
     book_type: str = "literary"  # "literary" | "technical"
     review_scope: str = "full"
     context_limit: int | None = None  # opt-in budgeting for a shorter context
+    # Larger pieces for models where each request is slow to start.
+    batch_tokens: int = BATCH_TOKENS
+    batch_segs: int = BATCH_MAX_SEGS
+    window_tokens: int = BIBLE_WINDOW
+    regroup: bool = False  # ask for missing passages together before asking one by one
 
 
 Emit = Callable[[dict], Awaitable[None]]
 
 
-def batches(segs: list[Segment], budget: int = BATCH_TOKENS) -> list[list[Segment]]:
+def batches(segs: list[Segment], budget: int = BATCH_TOKENS, most: int = BATCH_MAX_SEGS) -> list[list[Segment]]:
     out: list[list[Segment]] = []
     cur: list[Segment] = []
     cur_tok = 0
     for s in segs:
         t = estimate_tokens(s.source)
         new_chapter = cur and cur[-1].chapter != s.chapter
-        if cur and (new_chapter or cur_tok + t > budget or len(cur) >= BATCH_MAX_SEGS):
+        if cur and (new_chapter or cur_tok + t > budget or len(cur) >= most):
             out.append(cur)
             cur, cur_tok = [], 0
         cur.append(s)
@@ -73,7 +79,7 @@ def parse_segs(text: str, n: int) -> list[str | None]:
 class Pipeline:
     def __init__(
         self,
-        client: LLMClient,
+        client: LanguageModel,
         store: Store,
         job_id: str,
         settings: Settings,
@@ -97,11 +103,12 @@ class Pipeline:
     # ---- planning ----------------------------------------------------------
     def _batches(self, segs: list[Segment]) -> list[list[Segment]]:
         limit = self.s.context_limit
-        return batches(segs, min(BATCH_TOKENS, max(100, (limit - SYSTEM_OVERHEAD) // 6)) if limit else BATCH_TOKENS)
+        budget = self.s.batch_tokens
+        return batches(segs, min(budget, max(100, (limit - SYSTEM_OVERHEAD) // 6)) if limit else budget, self.s.batch_segs)
 
     def bible_windows(self, segs: list[Segment]) -> list[str]:
         windows, cur, cur_tok = [], [], 0
-        budget = min(BIBLE_WINDOW, max(200, self.s.context_limit // 3)) if self.s.context_limit else BIBLE_WINDOW
+        budget = min(self.s.window_tokens, max(200, self.s.context_limit // 3)) if self.s.context_limit else self.s.window_tokens
         for s in segs:
             if s.kind in ("attr", "meta"):
                 continue
@@ -166,12 +173,12 @@ class Pipeline:
         budget = await self._output_budget(messages, max_tokens)
         if budget < 160:
             raise UserError("context_small", "not enough context for glossary analysis")
-        return await self.client.chat_json(messages, temperature=temperature, max_tokens=budget)
+        return await self.client.chat_json(messages, temperature=temperature, max_tokens=budget, purpose="analysis")
 
     async def _call(self, messages: list[dict], planned: Work, **kw) -> Completion:
         self._check_stop()
         comp = await self.client.chat(messages, **kw)
-        self.eta.record(planned, comp.prompt_tokens, comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds)
+        self.eta.record(planned, comp.prompt_tokens, comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds, comp.wall_seconds)
         return comp
 
     # ---- pass A: book bible ------------------------------------------------
@@ -205,7 +212,7 @@ class Pipeline:
             try:
                 data, comp = await self._bible_json(
                     prompts.bible_extract_messages(self.s.src, w, known, self.s.book_type), temperature=0.1, max_tokens=1500)
-                self.eta.record(planned, comp.prompt_tokens, comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds)
+                self.eta.record(planned, comp.prompt_tokens, comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds, comp.wall_seconds)
             except LLMError as e:
                 log.warning("bible window %d failed: %s", i, e)
                 self.eta.skip(planned)
@@ -221,7 +228,7 @@ class Pipeline:
             style, comp = await self._bible_json(
                 prompts.bible_style_messages(self.s.src, self.s.tgt, sample, known, self.s.book_type), temperature=0.2, max_tokens=800)
             self.eta.record(Work(estimate_tokens(sample) + 300, 300), comp.prompt_tokens,
-                            comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds)
+                            comp.completion_tokens, comp.prompt_seconds, comp.gen_seconds, comp.wall_seconds)
         except LLMError as e:
             log.warning("style analysis failed: %s", e)
 
@@ -322,15 +329,28 @@ class Pipeline:
         if budget < max(64, int(sum(estimate_tokens(s.source) for s in batch) * langs.expansion_ratio(self.s.src, self.s.tgt))):
             raise UserError("context_small", "the full paragraph and its glossary do not fit in the selected context")
         try:
-            comp = await self._call(msgs, planned, temperature=0.35, max_tokens=budget)
+            comp = await self._call(msgs, planned, temperature=0.35, max_tokens=budget,
+                                    purpose="translation", part=batch[0].chapter)
             outs = parse_segs(comp.text, len(batch))
         except LLMError as e:
             log.warning("batch failed, falling back to single segments: %s", e)
             self.eta.skip(planned)
             outs = [None] * len(batch)
 
+        settled: dict[int, str] = {}
+        lost = [i for i, out in enumerate(outs) if not out]
+        if self.s.regroup and lost and len(batch) > 1:
+            # Halving isolates the passage that breaks an answer; the rest still travels together.
+            halves = [lost] if len(lost) < len(batch) else [lost[:len(lost) // 2], lost[len(lost) // 2:]]
+            for part in halves:
+                again = await self._translate_batch([batch[i] for i in part], context, all_batches, bi, Work())
+                settled.update(zip(part, again))
+
         results = []
-        for seg, out in zip(batch, outs):
+        for i, (seg, out) in enumerate(zip(batch, outs)):
+            if i in settled:  # already checked and saved
+                results.append(settled[i])
+                continue
             problems = validators.validate(seg.source, out or "", self.s.src, self.s.tgt) if out else ["missing"]
             if problems:
                 out, problems = await self._retry_single(seg, context, out, problems)
@@ -340,7 +360,7 @@ class Pipeline:
 
     async def _retry_single(self, seg: Segment, context, best: str | None, best_problems: list[str]):
         """Re-translate one segment alone, keeping the least problematic candidate."""
-        for attempt, temp in enumerate((0.2, 0.6)):
+        for temp in (0.2,) if self.s.regroup else (0.2, 0.6):
             hint = ""
             if best_problems and best_problems != ["missing"]:
                 hint = f"\n(A previous attempt had these problems: {'; '.join(best_problems)}. Avoid them.)"
@@ -353,7 +373,7 @@ class Pipeline:
                 budget = await self._output_budget(msgs, estimate_tokens(seg.source) * 3 + 200)
                 if budget < 64:
                     break
-                comp = await self.client.chat(msgs, temperature=temp, max_tokens=budget)
+                comp = await self.client.chat(msgs, temperature=temp, max_tokens=budget, purpose="translation", part=seg.chapter)
             except LLMError:
                 continue
             cand = parse_segs(comp.text, 1)[0] or comp.text.strip()
@@ -386,7 +406,7 @@ class Pipeline:
         try:
             if budget < max(64, sum(estimate_tokens(d) for d in drafts)):
                 raise UserError("context_small", "the paragraph and draft do not fit for editorial review")
-            comp = await self._call(msgs, planned, temperature=0.2, max_tokens=budget)
+            comp = await self._call(msgs, planned, temperature=0.2, max_tokens=budget, purpose="review", part=batch[0].chapter)
             outs = parse_segs(comp.text, len(batch))
         except LLMError as e:
             log.warning("review failed, keeping drafts: %s", e)

@@ -1,4 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
+import KindleSettings from "../components/KindleSettings";
 import { Button, Field, Segmented } from "../components/ui";
 import { t } from "../lib/i18n";
 import { useApp } from "../lib/store";
@@ -68,7 +69,7 @@ export default function Settings() {
           />
         </Field>
 
-        <Field label={t("s.context")} hint={t("s.context.hint")}>
+        <Field label={t("s.context")} hint={`${t("s.context.hint")} ${t("s.context.local")}`}>
           <Segmented
             value={String(settings.ctxSize)}
             onChange={(v) => updateSettings({ ctxSize: Number(v) })}
@@ -88,6 +89,8 @@ export default function Settings() {
             </label>
           </div>
         </Field>
+
+        <KindleSettings />
 
         <Field label={t("u.title")}>
           <div className="flex items-center gap-4 rounded-xl border border-rule bg-card px-4 py-3">

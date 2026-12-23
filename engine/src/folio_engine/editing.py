@@ -2,13 +2,14 @@
 
 import re
 from collections import Counter
+from pathlib import Path
 
 from .errors import UserError
-from .eta import EtaTracker
-from .llm.server_manager import LlamaServerManager, ServerConfig
+from .llm import backends
+from .llm.server_manager import LlamaServerManager
 from .store import Store
 from .translate import placeholders, prompts, validators
-from .translate.pipeline import Pipeline, Settings, parse_segs
+from .translate.pipeline import Pipeline, parse_segs
 from .translate.segments import Segment, estimate_tokens
 
 # BabelDOC's inline markup in PDF paragraphs: <style id='1'>…</style>, {v1}, <b1>…
@@ -46,22 +47,19 @@ async def retranslate(store: Store, llm: LlamaServerManager, current_job: dict |
     seg = store.segment(job["id"], seg_id)
     if not seg:
         raise UserError("segment_not_found", "paragraph not found", 404)
-    opts = job["options"]
-    config = ServerConfig.from_options(opts)
+    backend = backends.choose(llm, store, job["options"], Path(job["input_path"]), job_id=job["id"], scope="retranslate")
     # Another book is being translated with a different model: switching models would kill it.
-    if current_job and current_job["id"] != job["id"] and llm.running and llm.config != config:
+    if backend.local and current_job and current_job["id"] != job["id"] and llm.running and llm.config != backend.config:
         raise UserError("model_busy", "another translation is using a different model", 409)
-    client = await llm.ensure(config)
+    client = await backend.connect()
 
     rows = store.segments(job["id"])
     pos = next(i for i, r in enumerate(rows) if r["seg_id"] == seg_id)
-    before = [r for r in rows[:pos] if r["kind"] not in ("attr", "meta") and (r["final"] or r["draft"])][-CONTEXT:]
-    after = next((r for r in rows[pos + 1:] if r["kind"] not in ("attr", "meta")), None)
+    before = [r for r in rows[:pos] if r["kind"] not in ("attr", "meta", "legacy") and (r["final"] or r["draft"])][-CONTEXT:]
+    after = next((r for r in rows[pos + 1:] if r["kind"] not in ("attr", "meta", "legacy")), None)
     context = [(placeholders.strip(r["source"]), placeholders.strip(r["final"] or r["draft"])) for r in before]
 
-    settings = Settings(job["src"], job["tgt"], job["quality"], opts.get("honorifics", "adapt"),
-                        opts.get("book_type", "literary"))
-    pipe = Pipeline(client, store, job["id"], settings, EtaTracker(), _noop, lambda: False)
+    pipe = Pipeline(client, store, job["id"], backend.settings(job), backend.eta(), _noop, lambda: False)
     pipe.bible = job["bible"]
     segment = Segment(seg_id, seg["chapter"], seg["kind"], seg["source"])
     user = prompts.translate_user([segment], context, placeholders.strip(after["source"])[:300] if after else "",
@@ -75,7 +73,8 @@ async def retranslate(store: Store, llm: LlamaServerManager, current_job: dict |
         user += f"\n\nThe reader's instruction for this passage (follow it): {instruction.strip()}"
     messages = [{"role": "system", "content": pipe._system(segment.plain, review=False)},
                 {"role": "user", "content": user}]
-    comp = await client.chat(messages, temperature=0.4, max_tokens=estimate_tokens(seg["source"]) * 3 + 300)
+    comp = await client.chat(messages, temperature=0.4, max_tokens=estimate_tokens(seg["source"]) * 3 + 300,
+                             purpose="retranslate", part=seg["chapter"])
     text = (parse_segs(comp.text, 1)[0] or comp.text).strip()
     problems = validators.validate(seg["source"], text, job["src"], job["tgt"])
     if err := check_markup(seg["source"], text):

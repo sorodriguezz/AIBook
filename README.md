@@ -2,10 +2,10 @@
 
 # AIBook.
 
-### Tus libros, en tu idioma. Sin que salgan de tu equipo.
+### Tus libros, en tu idioma. En tu equipo.
 
 Traduce novelas y libros técnicos en **PDF y EPUB** con inteligencia artificial que funciona en tu propio ordenador.
-Sin suscripciones, sin subir nada a la nube, sin perder una sola página de formato.
+Sin suscripciones, sin subir nada a la nube si tú no lo pides.
 
 [**Descargar AIBook**](https://github.com/sorodriguezz/AIBook/releases/latest) · macOS (Apple Silicon) · Windows · Windows ARM
 
@@ -24,7 +24,11 @@ Arrastra un PDF o un EPUB, elige el idioma y pulsa **Traducir**. AIBook lee el l
 ## Por qué AIBook
 
 **🔒 Privado de verdad**
-Todo ocurre en tu equipo. Ni el libro ni una sola frase de la traducción salen de él. Funciona incluso sin internet, una vez descargado el modelo.
+Con los modelos de tu equipo, ni el libro ni una sola frase de la traducción salen de él. Funciona sin internet una vez descargado el modelo; el primer PDF descarga además unos 330 MB de fuentes y de análisis de página.
+
+Hay dos funciones opcionales que sí envían contenido, y siempre te lo preguntan antes:
+- **Traducir con un proveedor** (Codex, Claude Code o Gemini) si ya tienes su programa. Das permiso libro a libro y ves qué se envía. [Más detalles](docs/PROVIDERS.md).
+- **Enviar a Kindle**, que entrega el archivo a Amazon desde tu cuenta de correo o desde su web. [Más detalles](docs/KINDLE.md).
 
 **📖 Traduce como un editor, no como un diccionario**
 Antes de traducir, AIBook conoce a los personajes, cómo habla cada uno, los lugares y los términos inventados del libro. Mantiene la voz de cada personaje, traduce los modismos por su sentido y respeta las convenciones de cada idioma, como los diálogos con raya en español o las comillas « » en francés.
@@ -37,6 +41,9 @@ AIBook reconoce el tipo de libro. En las novelas cuida el estilo y la voz; en lo
 
 **✍️ Tú tienes la última palabra**
 Revisa el glosario de personajes y términos antes de empezar, compara el original con la traducción párrafo a párrafo y corrige lo que quieras. ¿Lees una saga? El glosario se comparte entre los libros de la serie, así los nombres no cambian de un tomo a otro.
+
+**🔎 Revisa solo lo dudoso**
+AIBook señala los pasajes con números distintos, texto que puede faltar, términos fuera del glosario o formato roto. Puedes pedir una segunda opinión a otro modelo y comparar: tu traducción no cambia hasta que elijas. En los PDF escaneados puedes corregir el texto de origen antes de traducir.
 
 **⏱️ Sabes cuánto falta**
 Una cuenta atrás realista que aprende de tu equipo, avisos al terminar y una cola para dejar varios libros traduciéndose mientras haces otra cosa. Si cierras la app, la traducción sigue donde la dejaste.
@@ -54,6 +61,7 @@ AIBook revisa tu memoria y tu tarjeta gráfica, y te dice qué modelos van **óp
 ## Y además
 
 - **Convierte entre EPUB y PDF**: pasa tus EPUB a PDF, o tus PDF a un EPUB que se adapta a cualquier pantalla.
+- **Vista de lectura**: mira cómo quedará el EPUB, con el ancho y la letra que quieras, junto a la misma página del PDF.
 - **Biblioteca**: todos tus libros y traducciones en un solo lugar, con sus portadas.
 - **Se actualiza sola**: cuando hay una versión nueva, AIBook te avisa y la instala sin interrumpir lo que estés traduciendo.
 

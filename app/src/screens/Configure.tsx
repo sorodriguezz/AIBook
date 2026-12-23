@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
+import PageReview from "../components/PageReview";
 import { Button, Cover, Field, FitBadge, LANGS, Segmented, Select } from "../components/ui";
-import { engine, native, type BookSample, type BookSettings, type ModelSpec } from "../lib/api";
+import { engine, native, type BookSample, type BookSettings } from "../lib/api";
 import { friendlyError } from "../lib/errors";
 import { bestQuant, executionMemory, recommend } from "../lib/estimate";
 import { glossaryFromJob, glossarySources, pickGlossaryFile } from "../lib/glossary";
 import { basename, bytes, duration } from "../lib/format";
 import { t, type Key } from "../lib/i18n";
+import { askConsent, cliConfig, COMPANY, roughRequests, scopesFor, usable as canUse } from "../lib/providers";
 import { installedModels, modelSpec, outputDir, prepareNotifications, useApp } from "../lib/store";
-import type { Benchmark, BookInfo, BookType, GlossaryFile, LangCode, Quality } from "../lib/types";
+import type { Benchmark, BookInfo, BookType, GlossaryFile, LangCode, ModelSpec, PagesOverview, ProviderId, Quality } from "../lib/types";
 
 /** Seconds per source token for each quality level, given measured speeds. */
 export function secondsPerToken(b: Benchmark | null, quality: Quality): number | null {
@@ -19,7 +21,7 @@ export function secondsPerToken(b: Benchmark | null, quality: Quality): number |
 }
 
 export default function Configure({ path }: { path: string }) {
-  const { go, settings, updateSettings, catalog, hardware, installed, jobs } = useApp();
+  const { go, settings, updateSettings, catalog, hardware, installed, jobs, providers, refreshProviders } = useApp();
   const [info, setInfo] = useState<BookInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [src, setSrcRaw] = useState<LangCode>("en");
@@ -52,6 +54,23 @@ export default function Configure({ path }: { path: string }) {
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [seed, setSeed] = useState<GlossaryFile | null>(null);
   const [seedError, setSeedError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PagesOverview | null>(null); // pages reviewed before translating
+  const [draftState, setDraftState] = useState<"closed" | "opening" | "open">("closed");
+  const [draftError, setDraftError] = useState<string | null>(null);
+  // Recognised text depends on the source language.
+  useEffect(() => { setDraft(null); setDraftState("closed"); }, [src]);
+  const openPages = async () => {
+    if (draft) return setDraftState(draftState === "open" ? "closed" : "open");
+    setDraftState("opening");
+    setDraftError(null);
+    try {
+      setDraft(await engine.draft(path, src, tgt));
+      setDraftState("open");
+    } catch (e) {
+      setDraftError(friendlyError(e));
+      setDraftState("closed");
+    }
+  };
   const seedSources = glossarySources(jobs, src, tgt);
   const queued = Object.values(jobs).some((j) => j.status === "running" || j.status === "queued");
   // A glossary only fits the language pair it was made for.
@@ -91,6 +110,11 @@ export default function Configure({ path }: { path: string }) {
   }, [path]);
 
   const available = useMemo(() => installedModels(), [catalog, installed]);
+  const [backend, setBackend] = useState(settings.backend);
+  const provider = providers.find((p) => p.id === backend);
+  useEffect(() => { refreshProviders().catch(() => {}); }, []);
+  const choosable = providers.filter(canUse);
+  const cliModel = backend === "local" ? "" : settings.cliModels[backend] ?? "";
   const usable = useMemo(() => available.map((m) => ({ ...m, quants: Object.fromEntries(
     Object.entries(m.quants).filter(([, q]) => installed.some((file) => file.file === q.file)),
   ) })), [available, installed]);
@@ -114,13 +138,16 @@ export default function Configure({ path }: { path: string }) {
     kv_cache: kvCache === "f16" ? undefined : kvCache,
   };
   const memory = spec && model ? executionMemory(spec.model, spec.quant, model, hardware) : null;
-  const fit = memory?.fit;
-  const request: BookSettings | null = model && { path, src, tgt, quality, model, honorifics,
-    glossary_seed: seed, book_type: bookType, low_memory: lowMemory, review_scope: reviewScope };
+  const local = backend === "local";
+  const fit = local ? memory?.fit : undefined;
+  const config = local ? model : canUse(provider) && (provider!.default_model || cliModel.trim())
+    ? cliConfig(backend, cliModel, settings.maxRequests) : null;
+  const request: BookSettings | null = config && { path, src, tgt, quality, model: config, honorifics,
+    glossary_seed: seed, book_type: bookType, low_memory: local && lowMemory, review_scope: reviewScope };
   const sampleKey = JSON.stringify(request);
   const currentSample = sample?.key === sampleKey ? sample.value : null;
 
-  const matchingBenchmark = lowMemory || gpu || threads || cache || model?.kv_cache ? null : spec?.benchmark ?? null;
+  const matchingBenchmark = !local || lowMemory || gpu || threads || cache || model?.kv_cache ? null : spec?.benchmark ?? null;
   const spt = secondsPerToken(matchingBenchmark, quality);
   const eta = spt && info?.tokens ? spt * info.tokens : null;
   const sampleEta = currentSample && info?.tokens && currentSample.source_tokens > 0
@@ -132,47 +159,48 @@ export default function Configure({ path }: { path: string }) {
     return current;
   };
 
+  /** Before using the model: enough memory here, or permission to send the book. */
+  const cleared = async (scopes: Parameters<typeof askConsent>[2]) => {
+    if (backend !== "local") return askConsent(path, backend, scopes);
+    if (executionMemory(spec!.model, spec!.quant, model!, await refreshMemory()).fit !== "no") return true;
+    throw new Error(t("cfg.memoryNo"));
+  };
+  const told = (e: unknown) => e instanceof Error && e.message === t("cfg.memoryNo") ? e.message : friendlyError(e);
+
   const preview = async () => {
-    if (!request || !spec) return;
+    if (!request) return;
     setSampling(true);
     setSampleError(null);
     try {
-      const current = await refreshMemory();
-      if (executionMemory(spec.model, spec.quant, request.model, current).fit === "no") {
-        setSampleError(t("cfg.memoryNo"));
-        return;
-      }
-      setSample({ key: sampleKey, value: await engine.sample(request) });
+      if (!(await cleared(["sample"]))) return;
+      setSample({ key: sampleKey, value: await engine.sample({ ...request, draft_id: draft?.job_id }) });
     } catch (e) {
-      setSampleError(friendlyError(e));
+      setSampleError(told(e));
     } finally {
       setSampling(false);
     }
   };
 
   const start = async () => {
-    if (!spec || !info || !request) return;
+    if (!info || !request) return;
     setBusy(true);
     setError(null);
     try {
-      const current = await refreshMemory();
-      if (executionMemory(spec.model, spec.quant, request.model, current).fit === "no") {
-        setError(t("cfg.memoryNo"));
-        return;
-      }
-      await updateSettings({ lastTarget: tgt, quality });
+      if (!(await cleared(scopesFor(quality)))) return;
+      await updateSettings({ lastTarget: tgt, quality, backend });
       prepareNotifications();
       const job = await engine.createJob({
         ...request,
-        model_id: spec.model.id,
+        model_id: local ? spec!.model.id : "",
         review_glossary: review && quality !== "fast",
         output_dir: outputDir(),
         benchmark: matchingBenchmark,
+        draft_id: draft?.job_id,
       });
       useApp.setState((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
       go({ name: "job", id: job.id });
     } catch (e) {
-      setError(friendlyError(e));
+      setError(told(e));
     } finally {
       setBusy(false);
     }
@@ -185,6 +213,19 @@ export default function Configure({ path }: { path: string }) {
       <Button variant="quiet" className="-ml-2 mb-6 mt-2" onClick={() => go({ name: "translate" })}>
         ← {t("cfg.cancel")}
       </Button>
+
+      {draftState === "open" && draft && (
+        <section className="rise mb-10 rounded-[22px] border border-rule bg-paper-2/40 p-6">
+          <div className="mb-4 flex items-start justify-between gap-6">
+            <div>
+              <h2 className="display text-[24px]">{t("pr.title")}</h2>
+              <p className="mt-1 max-w-[560px] text-[12.5px] text-ink-2">{t("pr.intro")}</p>
+            </div>
+            <Button variant="primary" onClick={() => setDraftState("closed")}>{t("pr.close")}</Button>
+          </div>
+          <PageReview jobId={draft.job_id} initial={draft} onChanged={() => setSample(null)} />
+        </section>
+      )}
 
       <div className="grid grid-cols-[180px_1fr] gap-12">
         <div className="rise">
@@ -203,8 +244,11 @@ export default function Configure({ path }: { path: string }) {
             {info?.title ?? (error ? basename(path) : <span className="breathe text-ink-3">{t("home.reading")}</span>)}
           </h1>
           {error && <div className="mt-4 rounded-xl bg-ribbon-soft px-4 py-3 text-[13px]">{error}</div>}
-          {info?.scanned_pages && info.scanned_pages.length > 0 && (
+          {!!info?.scanned_pages?.length && (
             <div className="mt-3 text-[12.5px] text-amber">{t("cfg.scanned", { n: info.scanned_pages.length })}</div>
+          )}
+          {!!info?.mixed_pages?.length && (
+            <div className="mt-1 text-[12.5px] text-amber">{t("cfg.mixed", { n: info.mixed_pages.length })}</div>
           )}
 
           <div className="mt-9 grid grid-cols-[1fr_auto_1fr] items-end gap-3">
@@ -239,7 +283,32 @@ export default function Configure({ path }: { path: string }) {
             </div>
           )}
 
-          <div className="mt-7">
+          {info?.format === "pdf" && (
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <Button disabled={draftState === "opening"} aria-expanded={draftState === "open"} onClick={() => void openPages()}>
+                {draftState === "opening" ? <span className="breathe">{t("pr.opening")}</span> : t(draft ? "pr.reopen" : "pr.open")}
+              </Button>
+              <span className="flex-1 text-[12px] text-ink-3">{t("pr.openHint")}</span>
+              {draftError && <p role="alert" className="w-full text-[13px] text-ribbon">{draftError}</p>}
+            </div>
+          )}
+
+          {(choosable.length > 0 || !local) && (
+            <div className="mt-7">
+              <Field label={t("cfg.where")} hint={local ? t("cfg.where.local.hint") : t("cfg.where.cli.hint", { c: COMPANY[backend] })}>
+                <Select value={backend} onChange={(v) => setBackend(v as typeof backend)}>
+                  <option value="local">{t("cfg.where.local")}</option>
+                  {[...choosable, ...(provider && !canUse(provider) ? [provider] : [])].map((p) => <option key={p.id} value={p.id}>{p.name} · {COMPANY[p.id]}</option>)}
+                </Select>
+              </Field>
+            </div>
+          )}
+
+          {!local && (
+            <CliOptions id={backend} info={info} quality={quality} />
+          )}
+
+          {local && <div className="mt-7">
             <Field label={t("cfg.model")}>
               {available.length === 0 ? (
                 <div className="flex items-center justify-between rounded-xl border border-dashed border-rule px-4 py-3">
@@ -260,9 +329,9 @@ export default function Configure({ path }: { path: string }) {
                 </div>
               )}
             </Field>
-          </div>
+          </div>}
 
-          {spec && memory && (
+          {local && spec && memory && (
             <section className="mt-7 rounded-2xl border border-rule bg-card/70 p-4">
               <Field label={t("cfg.resources")}>
                 <Segmented value={lowMemory ? "low" : "auto"} onChange={(value) => setLowMemory(value === "low")}
@@ -300,7 +369,7 @@ export default function Configure({ path }: { path: string }) {
                   <Field label={t("cfg.kvCache")}><Select value={kvCache ?? "f16"} onChange={(v) => setKvCache(v as ModelSpec["kv_cache"])}>
                     {(["f16", "q8_0", "q4_0"] as const).map((v) => <option key={v}>{v}</option>)}
                   </Select></Field>
-                  {quality === "best" && (info?.format === "epub" || !!info?.scanned_pages?.length) &&
+                  {quality === "best" && (info?.format === "epub" || !!info?.scanned_pages?.length || !!info?.mixed_pages?.length) &&
                     <Field label={t("cfg.reviewScope")}><Select value={reviewScope} onChange={(v) => setReviewScope(v as typeof reviewScope)}>
                       <option value="full">{t("cfg.reviewFull")}</option><option value="flagged">{t("cfg.reviewFlagged")}</option>
                     </Select></Field>}
@@ -392,14 +461,15 @@ export default function Configure({ path }: { path: string }) {
             </label>
           )}
 
-          {spec && info && <section className="mt-7 border-t border-rule pt-5">
-            <Button disabled={sampling || queued || busy || fit === "no"} onClick={() => void preview()}>
+          {config && info && <section className="mt-7 border-t border-rule pt-5">
+            <Button disabled={sampling || (local && queued) || busy || fit === "no"} onClick={() => void preview()}>
               {t(sampling ? "cfg.sampling" : "cfg.sample")}
             </Button>
             <p className="mt-2 text-[12px] text-ink-3">{t("cfg.sampleHint")}</p>
             {sampleError && <p role="alert" className="mt-2 text-[13px] text-ribbon">{sampleError}</p>}
             {currentSample && <div className="mt-4 space-y-3" aria-live="polite">
               <p className="text-[12px] text-ink-2">{t("cfg.sampleMeasured", { t: duration(currentSample.seconds) })}
+                {currentSample.usage && ` · ${t("cfg.sampleUsage", { r: currentSample.usage.requests ?? 0, n: ((currentSample.usage.prompt_tokens ?? 0) + (currentSample.usage.completion_tokens ?? 0)).toLocaleString() })}`}
                 {currentSample.kind !== "epub" && currentSample.items[0] && ` · ${t("job.page", { n: currentSample.items[0].chapter + 1 })}`}
               </p>
               {currentSample.items.map((item, i) => <div key={i} className="grid gap-3 rounded-xl border border-rule bg-card p-4 sm:grid-cols-2">
@@ -416,12 +486,50 @@ export default function Configure({ path }: { path: string }) {
                 : eta ? t("cfg.estimate", { t: duration(eta) }) : ""}
               {queued && <div className="mt-0.5">{t("cfg.queueHint")}</div>}
             </div>
-            <Button variant="primary" disabled={!spec || !info || busy || sampling || fit === "no" || src === tgt} onClick={start}>
+            <Button variant="primary" disabled={!config || !info || busy || sampling || fit === "no" || src === tgt} onClick={start}>
               {queued ? t("cfg.startQueued") : t("cfg.start")} →
             </Button>
           </div>
         </div>
       </div>
     </div>
+  );
+}
+
+/** A provider's model and how much of it one book may use. No memory, GPU or quantization: they are not ours to set. */
+function CliOptions({ id, info, quality }: { id: ProviderId; info: BookInfo | null; quality: Quality }) {
+  const { settings, updateSettings, providers, go } = useApp();
+  const provider = providers.find((p) => p.id === id);
+  const rough = info ? roughRequests(info, quality) : null;
+  if (!canUse(provider)) {
+    return (
+      <div className="mt-4 flex items-center justify-between gap-4 rounded-xl border border-dashed border-rule px-4 py-3 text-[13px] text-ink-2">
+        <span>{provider ? t(`pv.state.${provider.state}` as Key) : t("pv.looking")}</span>
+        <Button onClick={() => go({ name: "models" })}>{t("cfg.goModels")}</Button>
+      </div>
+    );
+  }
+  return (
+    <section className="mt-4 grid gap-4 rounded-2xl border border-rule bg-card/70 p-4 sm:grid-cols-2">
+      <Field label={t("pv.model")} hint={t(provider!.default_model ? "pv.modelHint" : "pv.modelNeeded")}>
+        <input
+          list={`cfg-models-${id}`} value={settings.cliModels[id] ?? ""} spellCheck={false} placeholder={t(provider!.default_model ? "pv.modelDefault" : "pv.modelNeeded")}
+          onChange={(e) => void updateSettings({ cliModels: { ...settings.cliModels, [id]: e.target.value } })}
+          className="h-10 w-full rounded-xl border border-rule bg-card px-3.5 text-[13px] outline-none focus:border-ink-3"
+        />
+        <datalist id={`cfg-models-${id}`}>{provider!.models.map((m) => <option key={m} value={m} />)}</datalist>
+      </Field>
+      <Field label={t("cfg.maxRequests")} hint={rough ? t("cfg.maxRequests.hint", { n: rough }) : undefined}>
+        <input
+          type="number" min={1} value={settings.maxRequests ?? ""} placeholder={t("cfg.noLimit")}
+          onChange={(e) => void updateSettings({ maxRequests: Math.max(0, Math.floor(Number(e.target.value))) || null })}
+          className="h-10 w-full rounded-xl border border-rule bg-card px-3.5 text-[13px] outline-none focus:border-ink-3"
+        />
+      </Field>
+      {(provider!.state === "auth" || provider!.state === "quota") && <p role="status" className="text-[12.5px] text-amber sm:col-span-2">
+        {t(`pv.state.${provider!.state}` as Key)}. {provider!.state === "auth" && t(id === "gemini" ? "pv.keyHint" : "pv.loginHint", { cmd: provider!.login })}
+      </p>}
+      <p className="text-[12px] text-ink-3 sm:col-span-2">{t(provider!.api_only ? "pv.billedApi" : "pv.billedPlan")}</p>
+    </section>
   );
 }

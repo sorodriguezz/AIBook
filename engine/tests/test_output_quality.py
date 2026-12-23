@@ -7,6 +7,7 @@ from folio_engine.errors import UserError
 from folio_engine.eta import EtaTracker
 from folio_engine.formats import layout_check
 from folio_engine.formats.epub import EpubBook
+from folio_engine.llm.backends import LocalBackend
 from folio_engine.llm.server_manager import ServerConfig
 from folio_engine.store import Store
 from folio_engine.translate.pipeline import Pipeline, Settings
@@ -74,7 +75,8 @@ async def test_short_context_splits_a_batch_without_losing_paragraphs(tmp_path):
 @pytest.mark.asyncio
 async def test_real_book_sample_uses_selected_profile(tmp_path):
     src = make_epub(tmp_path / "sample.epub")
-    config = ServerConfig.from_options({"model_path": "small.gguf", "low_memory": True})
+    options = {"model_path": "small.gguf", "low_memory": True}
+    config = ServerConfig.from_options(options)
 
     class Manager:
         async def ensure(self, selected):
@@ -82,6 +84,6 @@ async def test_real_book_sample_uses_selected_profile(tmp_path):
             assert selected.cache_ram_mb == 128 and selected.micro_batch_size == 64
             return FakeClient()
 
-    preview = await sample.run(src, Manager(), config, "en", "es", "best", "technical", "adapt", None, "full", True)
+    preview = await sample.run(src, Manager(), LocalBackend(Manager(), options), "en", "es", "best", "technical", "adapt", None, "full", True)
     assert preview["kind"] == "epub" and preview["source_tokens"] > 0
     assert any("Mira" in row["source"] and row["target"] for row in preview["items"])

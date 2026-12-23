@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import Providers from "../components/Providers";
 import { Bar, Button, FitBadge, LANGS, Strength } from "../components/ui";
 import { engine, native, type LlmStatus } from "../lib/api";
 import { friendlyError } from "../lib/errors";
@@ -36,6 +37,8 @@ export default function Models() {
           <ModelCard key={m.id} m={m} delay={100 + i * 50} />
         ))}
       </div>
+
+      <Providers />
     </div>
   );
 }

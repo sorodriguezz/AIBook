@@ -5,17 +5,84 @@ import type {
   Bible,
   GlossaryFile,
   BookInfo,
+  BookPreview,
   CatalogModel,
+  Doubt,
   DownloadProgress,
+  EpubReport,
+  OpinionPlan,
   Hardware,
   InstalledModel,
   Job,
+  ModelConfig,
+  ModelSpec,
+  PageAction,
+  PageData,
+  PageIssue,
+  PagesOverview,
+  Provider,
+  ProviderId,
+  ProviderProbe,
+  Scope,
   Segment,
   SegmentCounts,
   SegmentPage,
+  Usage,
 } from "./types";
 
 // ---- Rust side ---------------------------------------------------------------
+
+export interface KindleStatus {
+  provider: string;
+  configured: boolean; // this build can send by email
+  connected: boolean;
+  sender: string;
+  destination: string;
+}
+
+export interface KindleLimit {
+  name: "attachment" | "message" | "amazon_mail" | "amazon_web";
+  limit: number;
+  actual: number;
+  ok: boolean;
+}
+
+export interface KindleAttempt {
+  id: string;
+  file_name: string;
+  size: number;
+  edition: string;
+  provider: string;
+  state: "sending" | "accepted" | "uncertain" | "failed";
+  code: string | null;
+  at: number;
+}
+
+export interface KindleTicket {
+  id: string;
+  path: string;
+  file_name: string;
+  format: "pdf" | "epub";
+  size: number;
+  modified: number;
+  edition: string;
+  sender: string;
+  destination: string;
+  provider: string;
+  limits: KindleLimit[];
+  web: KindleLimit;
+  blocked: string | null;
+  previous: KindleAttempt | null;
+}
+
+/** Failures come as { code, detail }, like the engine's. */
+async function kindle<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (e: any) {
+    throw e?.code ? new EngineError(e.detail || e.code, 1, e.code) : e;
+  }
+}
 
 export const native = {
   catalog: () => invoke<{ version: number; models: CatalogModel[] }>("catalog"),
@@ -29,6 +96,16 @@ export const native = {
   deleteModel: (file: string) => invoke<void>("delete_model", { file }),
   engineLog: () => invoke<string | null>("engine_log"),
   setKeepAwake: (on: boolean) => invoke<void>("set_keep_awake", { on }),
+  kindleStatus: () => kindle<KindleStatus>("kindle_status"),
+  kindleConfigure: (sender: string, destination: string) => kindle<KindleStatus>("kindle_configure", { sender, destination }),
+  /** Opens the system browser and waits for the person to decide. */
+  kindleConnect: () => kindle<KindleStatus>("kindle_connect"),
+  kindleCancelConnect: () => kindle<void>("kindle_cancel_connect"),
+  /** false: forgotten here, but the provider could not be told. */
+  kindleDisconnect: () => kindle<boolean>("kindle_disconnect"),
+  kindlePrepare: (request: { path: string; edition: string; revision: string }) => kindle<KindleTicket>("kindle_prepare", { request }),
+  /** Sends exactly what the ticket shows; the ticket works once. */
+  kindleSend: (ticket: string, again: boolean) => kindle<KindleAttempt>("kindle_send", { ticket, again }),
   onDownload: (cb: (p: DownloadProgress) => void): Promise<UnlistenFn> =>
     listen<DownloadProgress>("download-progress", (e) => cb(e.payload)),
 };
@@ -124,23 +201,14 @@ export interface LlmStatus {
   unload_in: number | null;
 }
 
-export interface ModelSpec {
-  model_path: string;
-  ctx_size: number;
-  gpu_layers: number;
-  threads?: number;
-  cache_ram_mb?: number;
-  batch_size?: number;
-  micro_batch_size?: number;
-  kv_cache?: "f16" | "q8_0" | "q4_0";
-}
+export type { ModelSpec } from "./types";
 
 export interface BookSettings {
   path: string;
   src: string;
   tgt: string;
   quality: string;
-  model: ModelSpec;
+  model: ModelConfig;
   honorifics: string;
   glossary_seed: GlossaryFile | null;
   book_type: "literary" | "technical";
@@ -152,6 +220,7 @@ export interface BookSample {
   kind: "epub" | "pdf" | "ocr";
   seconds: number;
   source_tokens: number;
+  usage?: Usage | null; // only for a provider's program
   items: { source: string; target: string; chapter: number; flagged: boolean }[];
 }
 
@@ -164,10 +233,13 @@ export const engine = {
     review_glossary: boolean;
     output_dir: string | null;
     benchmark: Benchmark | null;
+    draft_id?: string | null;
   }) => call<Job>("POST", "/jobs", req),
-  sample: (req: BookSettings) => call<BookSample>("POST", "/sample", req),
+  sample: (req: BookSettings & { draft_id?: string | null }) => call<BookSample>("POST", "/sample", req),
   pause: (id: string) => call("POST", `/jobs/${id}/pause`),
-  resume: (id: string, model?: ModelSpec) => call("POST", `/jobs/${id}/resume`, model ?? null),
+  /** Continue; with a model, continue with that one instead. */
+  resume: (id: string, model?: ModelConfig, modelId = "") =>
+    call("POST", `/jobs/${id}/resume${modelId ? `?model_id=${encodeURIComponent(modelId)}` : ""}`, model ?? null),
   resumeLighter: (id: string) => call("POST", `/jobs/${id}/resume?lighter=true`, null),
   cancel: (id: string) => call("POST", `/jobs/${id}/cancel`),
   remove: (id: string) => call("DELETE", `/jobs/${id}`),
@@ -183,9 +255,26 @@ export const engine = {
   editSegment: (id: string, seg_id: string, text: string) => call<Segment>("PUT", `/jobs/${id}/segment`, { seg_id, text }),
   retranslate: (id: string, seg_id: string, instruction: string) =>
     call<{ text: string; problems: string[] }>("POST", `/jobs/${id}/segment/retranslate`, { seg_id, instruction }),
+  /** Lays the EPUB out without exporting it, and each chapter as inert HTML. */
+  preview: (id: string) => call<BookPreview>("GET", `/jobs/${id}/preview`),
+  previewChapter: (id: string, mark: string, n: number) => call<{ html: string }>("GET", `/jobs/${id}/preview/${mark}/${n}`),
+  doubts: (id: string) => call<Doubt[]>("GET", `/jobs/${id}/doubts`),
+  /** What would be sent to a second model. Sends nothing. */
+  previewOpinion: (id: string, seg_ids: string[]) => call<OpinionPlan>("POST", `/jobs/${id}/second-opinion/preview`, { seg_ids }),
+  askOpinion: (id: string, seg_ids: string[], digest: string, model: ModelConfig) =>
+    call<Doubt[]>("POST", `/jobs/${id}/second-opinion`, { seg_ids, digest, model }),
+  settleProposal: (id: string, seg_id: string, accept: boolean) => call<Segment>("POST", `/jobs/${id}/proposal`, { seg_id, accept }),
   /** Rebuild the book from stored translations; with a label, as a separate partial file. */
-  exportBook: (id: string, partialLabel?: string) =>
-    call<{ path: string }>("POST", `/jobs/${id}/export`, { partial_label: partialLabel ?? null }),
+  exportBook: (id: string, partialLabel?: string, asEpub = false) =>
+    call<{ path: string }>("POST", `/jobs/${id}/export`, { partial_label: partialLabel ?? null, as_epub: asEpub }),
+  /** The pages of a PDF before translating it; reused, so earlier corrections are kept. */
+  draft: (path: string, src: string, tgt: string) => call<PagesOverview>("POST", "/drafts", { path, src, tgt }),
+  pages: (id: string) => call<PagesOverview>("GET", `/jobs/${id}/pages`),
+  issues: (id: string) => call<PageIssue[]>("GET", `/jobs/${id}/issues`),
+  page: (id: string, n: number) => call<PageData>("GET", `/jobs/${id}/pages/${n}`),
+  recognizePage: (id: string, n: number) => call<PageData>("POST", `/jobs/${id}/pages/${n}/recognize`),
+  correctPage: (id: string, n: number, req: PageAction) => call<PageData>("POST", `/jobs/${id}/pages/${n}`, req),
+  checkEpub: (path: string) => call<EpubReport>("POST", "/epub/check", { path }),
   exportGlossary: (id: string, path: string, bible?: Bible) =>
     call<{ path: string }>("POST", `/jobs/${id}/glossary/export`, { path, bible: bible ?? null }),
   readGlossary: (path: string) => call<GlossaryFile>("POST", "/glossary/read", { path }),
@@ -199,7 +288,20 @@ export const engine = {
   convert: (req: { path: string; target: "pdf" | "epub"; options: Record<string, any>; out_dir: string | null; title?: string }) =>
     call<Conversion>("POST", "/conversions", req),
   cancelConversion: (id: string) => call("POST", `/conversions/${id}/cancel`),
+  conversionView: async (id: string, n: number, which: "source" | "output") => {
+    const { url, token } = await engineInfo();
+    return `${url}/conversions/${id}/view?n=${n}&which=${which}&token=${token}`;
+  },
   removeConversion: (id: string) => call("DELETE", `/conversions/${id}`),
+  /** What is installed. Sends nothing and spends nothing. */
+  providers: (refresh = false) => call<Provider[]>("GET", `/providers?refresh=${refresh}`),
+  /** One real request with a sentence of ours: it may use the person's quota. */
+  probeProvider: (id: ProviderId, model: string | null) => call<ProviderProbe>("POST", `/providers/${id}/probe`, { model }),
+  consents: (path: string, provider: ProviderId) =>
+    call<Scope[]>("GET", `/consents?path=${encodeURIComponent(path)}&provider=${provider}`),
+  giveConsent: (path: string, provider: ProviderId, scopes: Scope[]) => call<Scope[]>("POST", "/consents", { path, provider, scopes }),
+  withdrawConsent: (path: string, provider: ProviderId) =>
+    call("DELETE", `/consents?path=${encodeURIComponent(path)}&provider=${provider}`),
   llmStatus: () => call<LlmStatus>("GET", "/llm/status"),
   llmStop: () => call<LlmStatus>("POST", "/llm/stop"),
   benchmark: (model: ModelSpec, tgt = "es") => call<Benchmark>("POST", "/benchmark", { model, tgt }),

@@ -118,6 +118,100 @@ export interface ProgressEvent {
   preview?: { source: string; target: string };
 }
 
+export type ProviderId = "codex" | "claude" | "gemini-api" | "gemini";
+export type Scope = "sample" | "analysis" | "translation" | "review" | "retranslate" | "second_opinion";
+
+/** A passage with a concrete problem, and what another model proposed for it. */
+export interface Doubt {
+  seg_id: string;
+  chapter: number;
+  source: string;
+  text: string;
+  kinds: ("numbers" | "omission" | "terms" | "format")[];
+  terms: string[];
+  origin: { page: number; block: string } | null; // recognised with doubts: fix that first
+  proposal: { text: string; model_id: string; problems: string[]; stale: boolean } | null;
+}
+
+/** Word for word what would be sent. */
+export interface OpinionPlan {
+  requests: { seg_ids: string[]; system: string; user: string }[];
+  digest: string;
+  tokens: number;
+}
+
+/** The EPUB as it would be exported now. `places`: page of the PDF → [chapter, element]. */
+export interface BookPreview {
+  mark: string;
+  chapters: { title: string; listed: boolean }[];
+  fixed: boolean;
+  pages: number | null;
+  places: Record<string, [number, number]> | null;
+  checks: {
+    chapters: { count: number; toc: number; broken: string[]; blank: number[] };
+    tables: { count: number; wide: { chapter: number; columns: number }[] };
+    links: { internal: number; external: number; broken: { chapter: number; text: string }[] };
+    notes: { linked: number; broken: { chapter: number; text: string }[]; no_return: number; loose: number };
+  };
+}
+
+/** llama-server on this computer. `kind` is missing in what earlier versions saved. */
+export interface ModelSpec {
+  kind?: "local";
+  model_path: string;
+  ctx_size: number;
+  gpu_layers: number;
+  threads?: number;
+  cache_ram_mb?: number;
+  batch_size?: number;
+  micro_batch_size?: number;
+  kv_cache?: "f16" | "q8_0" | "q4_0";
+}
+
+/** A provider's own program: chosen by name, never by path or command. */
+export interface CliSpec {
+  kind: "cli";
+  provider: ProviderId;
+  model: string | null; // null: the program's default
+  max_requests?: number | null;
+  max_tokens?: number | null;
+}
+
+export type ModelConfig = ModelSpec | CliSpec;
+
+export interface Provider {
+  id: ProviderId;
+  name: string;
+  // "unverified": installed and maybe signed in, but nothing has been asked yet.
+  state: "missing" | "incompatible" | "unsafe" | "auth" | "unverified" | "ready" | "quota" | "network";
+  version: string | null;
+  path: string | null;
+  login: string;
+  api_only: boolean;
+  models: string[];
+  default_model: boolean;
+  context_tokens: number;
+  context_known: boolean;
+  detail: string;
+}
+
+export interface ProviderProbe {
+  status: Provider;
+  text: string;
+  seconds: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated: boolean;
+}
+
+export interface Usage {
+  requests?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  seconds?: number;
+  estimated?: boolean;
+}
+
 export interface BookInfo {
   format: "epub" | "pdf";
   title: string;
@@ -128,6 +222,7 @@ export interface BookInfo {
   segments?: number;
   tokens?: number;
   scanned_pages?: number[];
+  mixed_pages?: number[];
   book_type?: BookType;
 }
 
@@ -186,7 +281,72 @@ export interface ExportEvent {
   error: string | null;
   error_code: string | null;
   at: number;
-  layout_issues?: { code: string; page?: number; count?: number }[];
+  layout_issues?: LayoutIssue[];
+}
+
+export interface LayoutIssue {
+  code: string;
+  page?: number; // from 1
+  count?: number;
+  block?: string;
+}
+
+export type PageKind = "digital" | "scanned" | "mixed" | "illustration" | "empty";
+
+/** One region of a page. Coordinates go from 0 to 1 over the displayed page. */
+export interface PageBlock {
+  id: string;
+  order: number;
+  cls: string;
+  origin: "native" | "ocr" | "hidden_layer";
+  polygon: [number, number][];
+  text: string | null;
+  corrected: string | null;
+  confidence: number | null; // the engine's own score, not a probability
+  reasons: string[];
+  keep: boolean;
+  human: boolean;
+  review: boolean;
+  editable: boolean;
+}
+
+export interface PageData {
+  page: number;
+  kind: PageKind;
+  status: "ok" | "failed";
+  reasons: string[];
+  blocks: PageBlock[];
+  undo: number;
+}
+
+export interface PagesOverview {
+  job_id: string;
+  pages: { page: number; kind: PageKind; needs_ocr: boolean; status: "ok" | "failed" | "pending"; review: number; reasons: string[] }[];
+  sample: number[];
+  partial: boolean;
+  bible_stale: boolean;
+}
+
+export interface PageIssue {
+  page: number;
+  block: string | null;
+  reasons: string[];
+  text: string;
+}
+
+export interface PageAction {
+  action: "text" | "accept" | "keep" | "use" | "move" | "merge" | "split" | "retry" | "undo";
+  block?: string;
+  blocks?: string[];
+  text?: string;
+  at?: number;
+  to?: number;
+}
+
+export interface EpubReport {
+  tool: "epubcheck" | "internal";
+  valid: boolean;
+  messages: { severity: string; id: string; message: string }[];
 }
 
 /** An AIBook glossary file, or another translation's bible used as one. */

@@ -2,6 +2,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useEffect, useState } from "react";
+import { KindleButton } from "../components/SendToKindle";
 import { Bar, Button, Field, LANGS, Segmented, Select } from "../components/ui";
 import { engine, type Conversion } from "../lib/api";
 import { friendlyError } from "../lib/errors";
@@ -205,6 +206,7 @@ function Row({ c }: { c: Conversion }) {
           <>
             <Button onClick={() => openPath(c.output_path)}>{t("job.open")}</Button>
             <Button variant="quiet" onClick={() => revealItemInDir(c.output_path)}>{t("job.reveal")}</Button>
+            <KindleButton path={c.output_path} variant="quiet" />
           </>
         )}
         {running ? (
