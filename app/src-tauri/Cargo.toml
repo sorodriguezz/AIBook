@@ -1,6 +1,6 @@
 [package]
 name = "aibook"
-version = "0.1.14"
+version = "0.1.15"
 description = "AIBook — traductor de libros con IA local"
 authors = ["sorodriguezz"]
 edition = "2024"
@@ -53,6 +53,11 @@ strip = true
 # symbols makes rustc fail with "can't find crate for `tauri_macros`".
 [profile.release.build-override]
 strip = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSUserInterfaceItemIdentification"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Foundation"] }

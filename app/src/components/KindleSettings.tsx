@@ -1,22 +1,20 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { native, type KindleStatus } from "../lib/api";
 import { friendlyError } from "../lib/errors";
 import { t } from "../lib/i18n";
-import { Button, Field } from "./ui";
+import { Button } from "./ui";
 
 const input = "h-10 w-full select-text rounded-xl border border-rule bg-card px-3.5 text-[13.5px] outline-none focus:border-ink-2 disabled:opacity-60";
 
 export default function KindleSettings() {
   const [status, setStatus] = useState<KindleStatus | null>(null);
-  const [sender, setSender] = useState("");
   const [destination, setDestination] = useState("");
-  const [busy, setBusy] = useState<"save" | "connect" | "disconnect" | null>(null);
+  const [busy, setBusy] = useState<"save" | "connect" | "disconnect" | "copy" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const show = (s: KindleStatus) => {
     setStatus(s);
-    setSender(s.sender);
     setDestination(s.destination);
   };
   useEffect(() => { native.kindleStatus().then(show).catch((e) => setError(friendlyError(e))); }, []);
@@ -33,17 +31,24 @@ export default function KindleSettings() {
       setBusy(null);
     }
   };
-  const save = async () => show(await native.kindleConfigure(sender, destination));
+  const save = () => run("save", async () => {
+    show(await native.kindleConfigure(destination));
+    setNote(t("kd.saved"));
+  });
   const connect = () => run("connect", async () => {
-    await save();
-    show(await native.kindleConnect());
+    const s = await native.kindleConnect();
+    setStatus(s); // an address typed meanwhile stays as it is
   });
   const disconnect = () => run("disconnect", async () => {
     const told = await native.kindleDisconnect();
-    show(await native.kindleStatus());
+    setStatus(await native.kindleStatus());
     setNote(t(told ? "kd.disconnected" : "kd.disconnectedOffline"));
   });
-  const changed = !!status && (sender !== status.sender || destination !== status.destination);
+  const copy = () => run("copy", async () => {
+    await navigator.clipboard.writeText(status!.sender);
+    setNote(t("kd.copied"));
+  });
+  const changed = !!status && destination.trim() !== status.destination;
 
   return (
     <section aria-label={t("kd.settings")}>
@@ -54,38 +59,59 @@ export default function KindleSettings() {
           <p className="mt-3 rounded-xl bg-paper-2 px-4 py-3 text-[12.5px] text-ink-2">{t("err.kindle_not_configured")}</p>
         ) : status && (
           <>
-            <ol className="mt-4 list-decimal space-y-1.5 pl-5 text-[12.5px] leading-relaxed text-ink-2">
-              <li>{t("kd.step1")}</li>
-              <li>{t("kd.step2")} <button className="underline underline-offset-2 hover:text-ink" onClick={() => openUrl("https://www.amazon.com/mycd")}>{t("kd.openAmazon")}</button></li>
-              <li>{t("kd.step3")}</li>
+            <ol className="mt-5 space-y-5">
+              <Step n={1} done={status.connected} title={t("kd.step1")}>
+                {status.connected ? (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span role="status" className="select-text break-all text-moss">{t("kd.connected")}: {status.sender}</span>
+                    <Button variant="quiet" disabled={!!busy} onClick={disconnect}>{t("kd.disconnect")}</Button>
+                  </div>
+                ) : (
+                  <>
+                    <p>{t("kd.step1Hint")}</p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                      {busy === "connect"
+                        ? <Button onClick={() => native.kindleCancelConnect()}>{t("kd.cancelConnect")}</Button>
+                        : <Button variant="primary" disabled={!!busy} onClick={connect}>{t("kd.connect")}</Button>}
+                      {busy === "connect" && <span role="status" className="breathe">{t("kd.waiting")}</span>}
+                    </div>
+                  </>
+                )}
+              </Step>
+              <Step n={2} title={t("kd.step2")}>
+                <p>{t("kd.step2Hint", { email: (status.connected && status.sender) || t("kd.yourGmail") })}</p>
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  <Button onClick={() => openUrl("https://www.amazon.com/mycd")}>{t("kd.openAmazon")}</Button>
+                  {status.connected && <Button disabled={!!busy} onClick={copy}>{t("kd.copyEmail")}</Button>}
+                </div>
+              </Step>
+              <Step n={3} done={!!status.destination && !changed} title={t("kd.step3")}>
+                <p>{t("kd.step3Hint")}</p>
+                <form className="mt-2.5 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (changed && !busy) void save(); }}>
+                  <input className={input} type="text" inputMode="email" autoCapitalize="off" autoCorrect="off" spellCheck={false} aria-label={t("kd.destination")}
+                    value={destination} placeholder="nombre_123@kindle.com" onChange={(e) => setDestination(e.target.value)} />
+                  {changed && <Button type="submit" variant="primary" disabled={!!busy}>{t("rv.save")}</Button>}
+                </form>
+              </Step>
             </ol>
-            <div className="mt-5 grid gap-4 sm:grid-cols-2">
-              <Field label={t("kd.destination")}>
-                <input className={input} type="email" value={destination} placeholder="nombre_123@kindle.com" onChange={(e) => setDestination(e.target.value)} />
-              </Field>
-              <Field label={t("kd.sender")}>
-                <input className={input} type="email" value={sender} disabled={status.connected} placeholder="nombre@gmail.com" onChange={(e) => setSender(e.target.value)} />
-              </Field>
-            </div>
-            <div className="mt-4 flex flex-wrap items-center gap-2">
-              {changed && <Button disabled={!!busy} onClick={() => run("save", save)}>{t("rv.save")}</Button>}
-              {status.connected ? (
-                <Button variant="quiet" disabled={!!busy} onClick={disconnect}>{t("kd.disconnect")}</Button>
-              ) : busy === "connect" ? (
-                <Button onClick={() => native.kindleCancelConnect()}>{t("kd.cancelConnect")}</Button>
-              ) : (
-                <Button variant="primary" disabled={!!busy || !sender.trim() || !destination.trim()} onClick={connect}>{t("kd.connect")}</Button>
-              )}
-              <span role="status" className={`text-[12.5px] ${status.connected ? "text-moss" : "text-ink-3"}`}>
-                {busy === "connect" ? t("kd.waiting") : t(status.connected ? "kd.connected" : "kd.notConnected")}
-              </span>
-            </div>
-            <p className="mt-3 text-[12px] leading-relaxed text-ink-3">{t("kd.permission")}</p>
+            <p className="mt-5 text-[12px] leading-relaxed text-ink-3">{t("kd.permission")}</p>
           </>
         )}
         {note && <p role="status" className="mt-3 text-[12.5px] text-ink-2">{note}</p>}
         {error && <p role="alert" className="mt-3 rounded-xl bg-ribbon-soft px-4 py-3 text-[13px]">{error}</p>}
       </div>
     </section>
+  );
+}
+
+function Step({ n, done, title, children }: { n: number; done?: boolean; title: string; children: ReactNode }) {
+  return (
+    <li className="flex gap-3.5">
+      <span aria-hidden className={`tabular flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[12px] ${done ? "border-moss text-moss" : "border-rule text-ink-2"}`}>{done ? "✓" : n}</span>
+      <div className="min-w-0 flex-1 text-[12.5px] leading-relaxed text-ink-2">
+        <h3 className="mb-1 text-[14px] font-medium leading-6 text-ink">{title}</h3>
+        {children}
+      </div>
+    </li>
   );
 }

@@ -166,6 +166,9 @@ jobs:
           # Updater signature (ed25519), not OS code signing.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Built into the app for Send to Kindle by Gmail (docs/KINDLE.md). Without them it only offers the website.
+          AIBOOK_GOOGLE_CLIENT_ID: ${{ secrets.AIBOOK_GOOGLE_CLIENT_ID }}
+          AIBOOK_GOOGLE_CLIENT_SECRET: ${{ secrets.AIBOOK_GOOGLE_CLIENT_SECRET }}
         with:
           projectPath: app
           tauriScript: pnpm tauri

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { engine } from "../lib/api";
 import { friendlyError } from "../lib/errors";
 import { t } from "../lib/i18n";
+import { noBrowserMenu } from "../lib/menu";
 import type { BookPreview, Job } from "../lib/types";
 import { Button, Select } from "./ui";
 
@@ -54,6 +55,7 @@ export default function ReadingPreview({ job }: { job: Job }) {
   const settle = useCallback(() => {
     const doc = frame.current?.contentDocument;
     if (!doc?.body) return;
+    doc.addEventListener("contextmenu", noBrowserMenu); // macOS does not deliver it: see menu.rs
     doc.documentElement.style.fontSize = `${size}px`;
     doc.body.style.padding = "0 14px";
     if (target.current !== null) {

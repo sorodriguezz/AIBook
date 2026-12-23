@@ -14,6 +14,13 @@ use super::*;
 const SENDER: &str = "reader@example.com";
 const DEVICE: &str = "reader_42@kindle.com";
 const TOKEN_OK: &str = r#"{"access_token":"access-1","expires_in":3600,"refresh_token":"refresh-1","scope":"https://www.googleapis.com/auth/gmail.send"}"#;
+/// What Google answers when it also says who authorised.
+fn token_for(claims: &str) -> String {
+    TOKEN_OK.replacen('{', &format!(r#"{{"id_token":"e30.{}.sig","#, URL_SAFE_NO_PAD.encode(claims)), 1)
+}
+fn token_ok() -> String {
+    token_for(&format!(r#"{{"email":"{SENDER}","email_verified":true}}"#))
+}
 const REFRESH_OK: &str = r#"{"access_token":"access-2","expires_in":3600}"#;
 
 #[derive(Default)]
@@ -53,7 +60,7 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let replies = Arc::new(Mutex::new(HashMap::from([
-            ("/token", vec![(200, TOKEN_OK.to_owned())]),
+            ("/token", vec![(200, token_ok())]),
             ("/revoke", vec![(200, "{}".to_owned())]),
             ("/upload", vec![(200, r#"{"id":"m1"}"#.to_owned())]),
         ])));
@@ -133,13 +140,14 @@ impl Lab {
         std::fs::create_dir_all(&dir).unwrap();
         let (server, vault) = (Server::start().await, Arc::new(Memory::default()));
         let kindle = kindle(&server, &vault, &dir);
-        kindle.configure(SENDER, DEVICE).unwrap();
+        kindle.configure(DEVICE).unwrap();
         Self { server, kindle, vault, dir }
     }
 
     async fn connected() -> Self {
         let lab = Self::new().await;
         lab.vault.set("refresh-1").unwrap();
+        lab.kindle.remember(&Addresses { sender: SENDER.into(), destination: DEVICE.into() }).unwrap();
         lab.server.reply("/token", &[(200, REFRESH_OK)]);
         lab
     }
@@ -184,9 +192,11 @@ async fn authorization_uses_pkce_one_state_and_the_minimum_scope() {
         *saved.lock().unwrap() = browser(url, |_, state| vec![format!("/?state={state}&code=the%2Fcode&scope=x")]);
         Ok(())
     }).await.unwrap();
-    assert!(status.connected);
+    // Nobody typed the sender: it is the account that authorised.
+    assert_eq!((status.connected, status.sender.as_str(), status.destination.as_str()), (true, SENDER, DEVICE));
     let asked = asked.lock().unwrap();
-    assert_eq!(asked["scope"], "https://www.googleapis.com/auth/gmail.send");
+    assert_eq!(asked["scope"], "openid email https://www.googleapis.com/auth/gmail.send");
+    assert!(!asked.contains_key("login_hint"));
     assert_eq!(asked["code_challenge_method"], "S256");
     assert!(asked["redirect_uri"].starts_with("http://127.0.0.1:"));
     let body = lab.server.calls("/token").remove(0).body;
@@ -223,6 +233,39 @@ async fn declining_or_unticking_the_permission_connects_nothing() {
     let result = lab.kindle.connect(Duration::from_secs(5), move |url| { browser(url, accept); Ok(()) }).await;
     assert_eq!(result.err().unwrap().code, "kindle_scope");
     assert!(lab.vault.get().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_account_google_does_not_vouch_for_connects_nothing() {
+    let lab = Lab::new().await;
+    let unverified = token_for(&format!(r#"{{"email":"{SENDER}","email_verified":false}}"#));
+    let forged = token_for(r#"{"email":"a@b.com\r\nBcc: x@y.com","email_verified":true}"#);
+    for answer in [TOKEN_OK, unverified.as_str(), forged.as_str()] {
+        lab.server.reply("/token", &[(200, answer)]);
+        let accept = |_: &str, state: &str| vec![format!("/?state={state}&code=c")];
+        let result = lab.kindle.connect(Duration::from_secs(5), move |url| { browser(url, accept); Ok(()) }).await;
+        assert_eq!(result.err().unwrap().code, "kindle_account");
+        assert!(lab.vault.get().unwrap().is_none() && lab.kindle.status().sender.is_empty());
+    }
+    assert_eq!(lab.server.calls("/revoke").len(), 3); // the access is given back
+}
+
+#[tokio::test]
+async fn the_kindle_address_can_be_written_before_during_or_after_connecting() {
+    let lab = Lab::new().await;
+    lab.kindle.configure("").unwrap();
+    let kindle = lab.kindle.clone();
+    let status = lab.kindle.connect(Duration::from_secs(5), move |url| {
+        kindle.configure(DEVICE).unwrap();
+        browser(url, |_, state| vec![format!("/?state={state}&code=c")]);
+        Ok(())
+    }).await.unwrap();
+    assert_eq!((status.sender.as_str(), status.destination.as_str()), (SENDER, DEVICE));
+    let path = lab.epub("a.epub");
+    assert_eq!(lab.ticket(&path).blocked, None);
+    lab.kindle.configure("").unwrap();
+    assert_eq!(lab.ticket(&path).blocked.as_deref(), Some("kindle_addresses"));
+    assert_eq!(lab.kindle.status().sender, SENDER);
 }
 
 #[tokio::test]
@@ -414,12 +457,11 @@ async fn only_real_books_and_real_kindle_addresses() {
         assert_eq!(lab.kindle.prepare(request).err().unwrap().code, "kindle_format");
     }
     for bad in ["reader@example.com", "a@kindle.com\r\nBcc: x@y.com", "a b@kindle.com", "a@b@kindle.com", "@kindle.com", "a@kindle.com.evil.org"] {
-        assert_eq!(lab.kindle.configure(SENDER, bad).err().unwrap().code, "kindle_destination");
+        assert_eq!(lab.kindle.configure(bad).err().unwrap().code, "kindle_destination");
     }
-    assert_eq!(lab.kindle.configure("other@example.com", DEVICE).err().unwrap().code, "kindle_disconnect_first");
     // Changing the destination voids what was already confirmed.
     let ticket = lab.ticket(&lab.epub("a.epub"));
-    lab.kindle.configure(SENDER, "someone@kindle.com").unwrap();
+    lab.kindle.configure("someone@kindle.com").unwrap();
     assert_eq!(lab.kindle.send(&ticket.id, false).await.unwrap_err().code, "kindle_ticket");
 }
 
@@ -429,6 +471,8 @@ async fn disconnecting_revokes_and_forgets() {
     assert!(lab.kindle.disconnect().await.unwrap());
     assert_eq!(lab.server.calls("/revoke")[0].body, b"token=refresh-1");
     assert!(lab.vault.get().unwrap().is_none());
+    let status = lab.kindle.status();
+    assert_eq!((status.sender.as_str(), status.destination.as_str()), ("", DEVICE)); // another account may follow
     lab.vault.set("refresh-1").unwrap();
     lab.server.reply("/revoke", &[(500, "")]);
     assert!(!lab.kindle.disconnect().await.unwrap()); // told to revoke by hand, but forgotten here

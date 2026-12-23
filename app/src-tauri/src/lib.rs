@@ -1,6 +1,8 @@
 mod downloads;
 mod hardware;
 mod kindle;
+#[cfg(target_os = "macos")]
+mod menu;
 mod power;
 mod sidecars;
 
@@ -39,6 +41,10 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             app.manage(Arc::new(kindle::Kindle::system(dir, &app.config().identifier)));
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                window.with_webview(|view| unsafe { menu::without_browser_entries(view.inner()) })?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

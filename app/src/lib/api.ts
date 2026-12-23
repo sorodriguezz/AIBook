@@ -97,7 +97,7 @@ export const native = {
   engineLog: () => invoke<string | null>("engine_log"),
   setKeepAwake: (on: boolean) => invoke<void>("set_keep_awake", { on }),
   kindleStatus: () => kindle<KindleStatus>("kindle_status"),
-  kindleConfigure: (sender: string, destination: string) => kindle<KindleStatus>("kindle_configure", { sender, destination }),
+  kindleConfigure: (destination: string) => kindle<KindleStatus>("kindle_configure", { destination }),
   /** Opens the system browser and waits for the person to decide. */
   kindleConnect: () => kindle<KindleStatus>("kindle_connect"),
   kindleCancelConnect: () => kindle<void>("kindle_cancel_connect"),

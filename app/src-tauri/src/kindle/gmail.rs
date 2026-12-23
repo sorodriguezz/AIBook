@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use url::{Url, form_urlencoded};
@@ -9,6 +10,8 @@ use url::{Url, form_urlencoded};
 use super::Failure;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+/// Which account was chosen, so nobody has to type it. It gives no access to the mailbox.
+const WHO: &str = "openid email";
 
 pub struct Access {
     pub token: String,
@@ -18,6 +21,8 @@ pub struct Access {
 pub struct Grant {
     pub access: Access,
     pub refresh: String,
+    /// The account that authorised. Empty if the provider did not say.
+    pub email: String,
 }
 
 /// `uncertain`: the message may have been accepted even though we never heard so.
@@ -37,7 +42,7 @@ pub trait MailProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn configured(&self) -> bool;
     fn limits(&self) -> Limits;
-    fn authorize_url(&self, redirect: &str, state: &str, challenge: &str, sender: &str) -> Result<Url, Failure>;
+    fn authorize_url(&self, redirect: &str, state: &str, challenge: &str, hint: &str) -> Result<Url, Failure>;
     fn exchange<'a>(&'a self, code: &'a str, verifier: &'a str, redirect: &'a str) -> BoxFuture<'a, Result<Grant, Failure>>;
     fn refresh<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Access, Failure>>;
     fn revoke<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<(), Failure>>;
@@ -121,6 +126,14 @@ fn access(body: &Value) -> Result<Access, Failure> {
     Ok(Access { token: token.to_owned(), until: Instant::now() + Duration::from_secs(seconds) })
 }
 
+/// The token comes straight from Google over TLS, so its signature adds nothing here (OpenID Connect Core, 3.1.3.7).
+fn email(body: &Value) -> Option<String> {
+    let claims = URL_SAFE_NO_PAD.decode(body["id_token"].as_str()?.split('.').nth(1)?).ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    claims["email_verified"].as_bool().filter(|ok| *ok)?;
+    claims["email"].as_str().map(str::to_owned)
+}
+
 impl MailProvider for Gmail {
     fn id(&self) -> &'static str {
         "gmail"
@@ -135,18 +148,22 @@ impl MailProvider for Gmail {
         Limits { attachment: 25 * 1024 * 1024, message: 36_700_160 }
     }
 
-    fn authorize_url(&self, redirect: &str, state: &str, challenge: &str, sender: &str) -> Result<Url, Failure> {
-        Url::parse_with_params(&format!("{}/o/oauth2/v2/auth", self.accounts), [
+    fn authorize_url(&self, redirect: &str, state: &str, challenge: &str, hint: &str) -> Result<Url, Failure> {
+        let scope = format!("{WHO} {SCOPE}");
+        let mut url = Url::parse_with_params(&format!("{}/o/oauth2/v2/auth", self.accounts), [
             ("client_id", self.client_id.as_str()),
             ("redirect_uri", redirect),
             ("response_type", "code"),
-            ("scope", SCOPE),
+            ("scope", scope.as_str()),
             ("code_challenge", challenge),
             ("code_challenge_method", "S256"),
             ("state", state),
-            ("login_hint", sender),
         ])
-        .map_err(|e| Failure::new("kindle_internal", e))
+        .map_err(|e| Failure::new("kindle_internal", e))?;
+        if !hint.is_empty() {
+            url.query_pairs_mut().append_pair("login_hint", hint);
+        }
+        Ok(url)
     }
 
     fn exchange<'a>(&'a self, code: &'a str, verifier: &'a str, redirect: &'a str) -> BoxFuture<'a, Result<Grant, Failure>> {
@@ -159,7 +176,7 @@ impl MailProvider for Gmail {
                 return Err(Failure::code("kindle_scope"));
             }
             let refresh = body["refresh_token"].as_str().filter(|t| !t.is_empty()).ok_or(Failure::code("kindle_auth"))?;
-            Ok(Grant { access: access(&body)?, refresh: refresh.to_owned() })
+            Ok(Grant { access: access(&body)?, refresh: refresh.to_owned(), email: email(&body).unwrap_or_default() })
         })
     }
 

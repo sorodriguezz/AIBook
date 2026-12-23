@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIBook: tus libros, en tu idioma</title>
+<meta name="description" content="AIBook traduce libros en PDF y EPUB con inteligencia artificial que funciona en tu propio equipo.">
+<link rel="icon" href="icon.png">
+<style>
+:root{--paper:#f5f0e6;--card:#fbf8f2;--ink:#1d1a15;--ink2:#57514a;--rule:#dcd3c3;--ribbon:#c4402b;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--paper:#15140f;--card:#1b1a15;--ink:#ede5d6;--ink2:#b4ab9c;--rule:#2f2c25;--ribbon:#e2604a}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.65 -apple-system,"Segoe UI",system-ui,sans-serif}
+main,header,footer{max-width:740px;margin:0 auto;padding:0 24px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-top:28px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;color:var(--ink);text-decoration:none}.brand img{width:36px;height:36px;clip-path:inset(11% round 22%)}
+h1,h2{font-family:Georgia,"Times New Roman",serif;font-weight:400;line-height:1.15;letter-spacing:-.01em;text-wrap:balance}
+h1{font-size:clamp(34px,6vw,54px);margin:64px 0 16px}h2{font-size:27px;margin:48px 0 10px}h3{font-size:17px;margin:26px 0 4px}
+p,li{color:var(--ink2)}strong{color:var(--ink)}a{color:var(--ribbon)}ul{padding-left:20px}li{margin:6px 0}
+.lead{font-size:20px}.cta{display:inline-block;margin:14px 0 6px;padding:12px 24px;border-radius:99px;background:var(--ink);color:var(--paper);text-decoration:none;font-weight:500}
+.shot{width:100%;height:auto;border:1px solid var(--rule);border-radius:14px;margin:36px 0 8px}.small{font-size:14.5px}
+footer{margin-top:72px;padding-top:22px;padding-bottom:40px;border-top:1px solid var(--rule);font-size:14.5px;display:flex;gap:22px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header><a class="brand" href="./"><img src="icon.png" alt="">AIBook</a><a href="privacy.html">Privacidad</a></header>
+<main>
+<h1>Tus libros, en tu idioma. En tu equipo.</h1>
+<p class="lead">AIBook es una app de escritorio que traduce novelas y libros técnicos en PDF y EPUB con inteligencia artificial que funciona en tu propio ordenador.</p>
+<a class="cta" href="https://github.com/sorodriguezz/AIBook/releases/latest">Descargar AIBook</a>
+<p class="small">macOS (Apple Silicon), Windows y Windows ARM.</p>
+<img class="shot" src="screenshot.jpg" alt="AIBook mostrando la pantalla Traduce un libro">
+<h2>Qué hace</h2>
+<ul>
+<li><strong>Traduce el libro entero</strong> y conserva capítulos, tablas e imágenes.</li>
+<li><strong>Trabaja en tu equipo.</strong> Con un modelo local, el libro no sale de él.</li>
+<li><strong>Convierte</strong> entre PDF y EPUB, y te deja revisar y corregir la traducción.</li>
+<li><strong>Envía libros a tu Kindle</strong>, si tú lo pides.</li>
+</ul>
+<h2>Por qué AIBook pide acceso a Google</h2>
+<p>Solo si quieres enviar libros a tu Kindle desde la app. Amazon los recibe por correo, así que AIBook te pide permiso para dos cosas:</p>
+<ul>
+<li><strong>Enviar correos en tu nombre</strong> (<code>gmail.send</code>): adjunta el libro que elegiste y lo manda a tu dirección de Kindle cuando pulsas «Enviar ahora».</li>
+<li><strong>Ver tu dirección de correo</strong> (<code>openid</code>, <code>email</code>): muestra desde qué cuenta se envía.</li>
+</ul>
+<p>AIBook no puede leer tu correo. Conectar Gmail es opcional, y puedes desconectarlo cuando quieras en Ajustes. Todo está explicado en la <a href="privacy.html">política de privacidad</a>.</p>
+</main>
+<footer><a href="./">Inicio</a><a href="privacy.html">Política de privacidad</a><a href="https://github.com/sorodriguezz/AIBook">Código en GitHub</a><a href="https://github.com/sorodriguezz/AIBook/issues">Contacto</a></footer>
+</body>
+</html>

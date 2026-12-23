@@ -228,30 +228,25 @@ impl Kindle {
         }
     }
 
-    pub fn configure(&self, sender: &str, destination: &str) -> Result<Status, Failure> {
-        let next = Addresses { sender: sender.trim().to_owned(), destination: destination.trim().to_owned() };
+    /// Only the Kindle address is typed; the sender is whoever authorised Gmail.
+    pub fn configure(&self, destination: &str) -> Result<Status, Failure> {
+        let next = Addresses { destination: destination.trim().to_owned(), ..self.addresses() };
         if !next.destination.is_empty() && !book::kindle_address(&next.destination) {
             return Err(Failure::code("kindle_destination"));
         }
-        if !next.sender.is_empty() && !book::valid_address(&next.sender) {
-            return Err(Failure::code("kindle_sender"));
-        }
-        let status = self.status();
-        if status.connected && status.sender != next.sender {
-            return Err(Failure::code("kindle_disconnect_first"));
-        }
-        write_json(&self.dir.join("kindle.json"), &next)?;
-        self.tickets.lock().unwrap().clear(); // they showed other addresses
+        self.remember(&next)?;
         Ok(self.status())
+    }
+
+    fn remember(&self, addresses: &Addresses) -> Result<(), Failure> {
+        write_json(&self.dir.join("kindle.json"), addresses)?;
+        self.tickets.lock().unwrap().clear(); // they showed other addresses
+        Ok(())
     }
 
     pub async fn connect(&self, limit: Duration, open: impl FnOnce(&str) -> Result<(), String>) -> Result<Status, Failure> {
         if !self.provider.configured() {
             return Err(Failure::code("kindle_not_configured"));
-        }
-        let Addresses { sender, destination } = self.addresses();
-        if sender.is_empty() || destination.is_empty() {
-            return Err(Failure::code("kindle_addresses"));
         }
         let stop = Arc::new(Notify::new());
         if let Some(previous) = self.connecting.lock().unwrap().replace(stop.clone()) {
@@ -259,14 +254,24 @@ impl Kindle {
         }
         let attempt = oauth::Attempt::start().await?;
         let (redirect, verifier) = (attempt.redirect.clone(), attempt.verifier.clone());
-        let url = self.provider.authorize_url(&redirect, &attempt.state, &attempt.challenge(), &sender)?;
+        let url = self.provider.authorize_url(&redirect, &attempt.state, &attempt.challenge(), &self.addresses().sender)?;
         open(url.as_str()).map_err(|e| Failure::new("kindle_browser", e))?;
         let code = tokio::select! {
             code = attempt.code(limit) => code?,
             _ = stop.notified() => return Err(Failure::code("kindle_cancelled")),
         };
         let grant = self.provider.exchange(&code, &verifier, &redirect).await?;
-        if let Err(e) = self.vault.set(&grant.refresh) {
+        let saved = if book::valid_address(&grant.email) {
+            self.vault.set(&grant.refresh).and_then(|()| {
+                // Read again: the Kindle address may have been written while the browser was open.
+                self.remember(&Addresses { sender: grant.email, ..self.addresses() }).inspect_err(|_| {
+                    let _ = self.vault.delete();
+                })
+            })
+        } else {
+            Err(Failure::code("kindle_account"))
+        };
+        if let Err(e) = saved {
             let _ = self.provider.revoke(&grant.refresh).await; // never leave access we cannot take back
             return Err(e);
         }
@@ -285,6 +290,7 @@ impl Kindle {
         *self.access.lock().unwrap() = None;
         let token = self.vault.get()?;
         self.vault.delete()?;
+        let _ = self.remember(&Addresses { sender: String::new(), ..self.addresses() }); // the next one may be another account
         Ok(match token {
             Some(token) => self.provider.revoke(&token).await.is_ok(),
             None => true,
@@ -330,10 +336,10 @@ impl Kindle {
         ];
         let blocked = if !status.configured {
             Some("kindle_not_configured")
-        } else if status.destination.is_empty() || status.sender.is_empty() {
-            Some("kindle_addresses")
         } else if !status.connected {
             Some("kindle_not_connected")
+        } else if status.destination.is_empty() {
+            Some("kindle_addresses")
         } else if limits.iter().any(|l| !l.ok) {
             Some("kindle_too_large")
         } else {
@@ -483,9 +489,9 @@ pub async fn kindle_status(kindle: Shared<'_>) -> Result<Status, Failure> {
 }
 
 #[tauri::command]
-pub async fn kindle_configure(kindle: Shared<'_>, sender: String, destination: String) -> Result<Status, Failure> {
+pub async fn kindle_configure(kindle: Shared<'_>, destination: String) -> Result<Status, Failure> {
     let kindle = kindle.inner().clone();
-    blocking(move || kindle.configure(&sender, &destination)).await?
+    blocking(move || kindle.configure(&destination)).await?
 }
 
 #[tauri::command]

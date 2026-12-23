@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aibook"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -39,6 +39,9 @@ dependencies = [
  "keepawake",
  "keyring",
  "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "reqwest",
  "serde",
  "serde_json",

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Política de privacidad de AIBook</title>
+<meta name="description" content="Qué datos usa AIBook, para qué y cómo borrarlos.">
+<link rel="icon" href="icon.png">
+<style>
+:root{--paper:#f5f0e6;--card:#fbf8f2;--ink:#1d1a15;--ink2:#57514a;--rule:#dcd3c3;--ribbon:#c4402b;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--paper:#15140f;--card:#1b1a15;--ink:#ede5d6;--ink2:#b4ab9c;--rule:#2f2c25;--ribbon:#e2604a}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.65 -apple-system,"Segoe UI",system-ui,sans-serif}
+main,header,footer{max-width:740px;margin:0 auto;padding:0 24px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding-top:28px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;color:var(--ink);text-decoration:none}.brand img{width:36px;height:36px;clip-path:inset(11% round 22%)}
+h1,h2{font-family:Georgia,"Times New Roman",serif;font-weight:400;line-height:1.15;letter-spacing:-.01em;text-wrap:balance}
+h1{font-size:clamp(34px,6vw,54px);margin:64px 0 16px}h2{font-size:27px;margin:48px 0 10px}h3{font-size:17px;margin:26px 0 4px}
+p,li{color:var(--ink2)}strong{color:var(--ink)}a{color:var(--ribbon)}ul{padding-left:20px}li{margin:6px 0}
+.lead{font-size:20px}.cta{display:inline-block;margin:14px 0 6px;padding:12px 24px;border-radius:99px;background:var(--ink);color:var(--paper);text-decoration:none;font-weight:500}
+.shot{width:100%;height:auto;border:1px solid var(--rule);border-radius:14px;margin:36px 0 8px}.small{font-size:14.5px}
+footer{margin-top:72px;padding-top:22px;padding-bottom:40px;border-top:1px solid var(--rule);font-size:14.5px;display:flex;gap:22px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header><a class="brand" href="./"><img src="icon.png" alt="">AIBook</a><a href="privacy.html">Privacidad</a></header>
+<main>
+<h1>Política de privacidad</h1>
+<p class="small">Última actualización: 23 de diciembre de 2026 · <a href="#english" lang="en">English version</a></p>
+<p class="lead">AIBook funciona en tu ordenador. No tiene servidores propios, cuentas, publicidad ni estadísticas de uso: quien desarrolla AIBook no recibe tus libros ni tus datos.</p>
+<h2>Datos de Google</h2>
+<p>Conectar Gmail es opcional y solo sirve para enviar libros a tu Kindle.</p>
+<h3>Qué se usa y para qué</h3>
+<ul>
+<li><strong>Permiso para enviar correos</strong> (<code>gmail.send</code>): enviar el libro que elegiste a la dirección de Kindle que escribiste, cada vez que lo confirmas. AIBook no puede leer, buscar ni borrar tus correos.</li>
+<li><strong>Tu dirección de correo</strong> (<code>openid</code>, <code>email</code>): mostrar la cuenta conectada y ponerla como remitente.</li>
+</ul>
+<h3>Dónde se guarda</h3>
+<ul>
+<li>La autorización de Google, en el almacén seguro de tu sistema: Llavero en macOS o Administrador de credenciales en Windows.</li>
+<li>Tu correo y tu dirección de Kindle, en un archivo de AIBook en tu equipo.</li>
+<li>Un registro local de los envíos: nombre y tamaño del archivo, fecha, resultado y una huella que evita repetirlos por error.</li>
+</ul>
+<h3>Con quién se comparte</h3>
+<p>El mensaje va directamente de tu equipo a Gmail, y Gmail lo entrega a Amazon. No pasa por servidores de AIBook. Los datos de Google no se venden, no se usan para publicidad y no se usan para entrenar modelos de inteligencia artificial.</p>
+<p>El uso que hace AIBook de la información recibida de las API de Google cumple la <a href="https://developers.google.com/terms/api-services-user-data-policy">Política de Datos del Usuario de los Servicios de las API de Google</a>, incluidos los requisitos de uso limitado.</p>
+<h3>Cómo borrarlo</h3>
+<p>En AIBook, abre <strong>Ajustes → Enviar a Kindle → Desconectar y revocar</strong>. Se borra la autorización de tu equipo y se avisa a Google. También puedes retirarla en <a href="https://myaccount.google.com/permissions">tu cuenta de Google</a>. Lo demás se elimina al borrar los datos de AIBook de tu equipo.</p>
+<h2>Tus libros</h2>
+<p>Con un modelo local, el libro y la traducción se quedan en tu equipo. Solo salen si tú lo decides:</p>
+<ul>
+<li><strong>Proveedores de IA</strong> (OpenAI, Anthropic o Google): si eliges traducir con uno, AIBook te muestra qué se enviará y pide permiso para cada libro. Se aplican las condiciones de ese proveedor.</li>
+<li><strong>Enviar a Kindle</strong>: Amazon recibe el archivo, por correo o porque tú lo subes en su web.</li>
+</ul>
+<h2>Otras conexiones</h2>
+<p>AIBook se conecta a GitHub para buscar actualizaciones y a servidores públicos, como Hugging Face, para descargar modelos y recursos. Como en cualquier descarga, esos servicios ven tu dirección IP. AIBook no les envía tus libros.</p>
+<h2>Cambios y contacto</h2>
+<p>Si esta política cambia, se actualizará esta página y su fecha. Para preguntas, <a href="https://github.com/sorodriguezz/AIBook/issues">escribe en GitHub</a>; es un espacio público, así que no incluyas datos personales. También puedes usar el correo de asistencia que Google muestra al conectar tu cuenta.</p>
+<section id="english" lang="en">
+<h2>Privacy policy (English)</h2>
+<p>AIBook runs on your computer. It has no servers, accounts, advertising or analytics of its own: its developer never receives your books or your data.</p>
+<h3>Google user data</h3>
+<ul>
+<li><strong>What is used:</strong> permission to send email (<code>gmail.send</code>), only to send the book you chose to the Kindle address you entered, each time you confirm it; and your email address (<code>openid</code>, <code>email</code>), to show the connected account and set the sender. AIBook cannot read, search or delete your email.</li>
+<li><strong>Where it is stored:</strong> only on your computer. The authorisation is kept in the system's secure storage (macOS Keychain or Windows Credential Manager). Your email, your Kindle address and a local log of deliveries (file name and size, date, result and a fingerprint) are kept in AIBook's files.</li>
+<li><strong>Who it is shared with:</strong> the message goes straight from your computer to Gmail, which delivers it to Amazon. Google user data is not sold, not used for advertising and not used to train AI models.</li>
+<li><strong>How to delete it:</strong> Settings → Send to Kindle → Disconnect and revoke, or your <a href="https://myaccount.google.com/permissions">Google Account permissions</a>. Deleting AIBook's data from your computer removes the rest.</li>
+</ul>
+<p>AIBook's use and transfer of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+<h3>Your books and other connections</h3>
+<p>With a local model, books stay on your computer. They leave it only if you choose an AI provider (OpenAI, Anthropic or Google), with your permission for each book, or send them to Kindle (Amazon). AIBook connects to GitHub to look for updates and to public servers such as Hugging Face to download models and resources.</p>
+<h3>Contact</h3>
+<p><a href="https://github.com/sorodriguezz/AIBook/issues">Open an issue on GitHub</a> (public: please leave out personal data), or use the support email Google shows when you connect your account.</p>
+</section>
+</main>
+<footer><a href="./">Inicio</a><a href="privacy.html">Política de privacidad</a><a href="https://github.com/sorodriguezz/AIBook">Código en GitHub</a><a href="https://github.com/sorodriguezz/AIBook/issues">Contacto</a></footer>
+</body>
+</html>

@@ -12,7 +12,7 @@ La app distingue «aceptado por Gmail» de «está en tu Kindle»: lo segundo lo
 ## Registrar el cliente de Google
 
 1. En [Google Cloud Console](https://console.cloud.google.com/) crea un proyecto y activa **Gmail API**.
-2. En **Google Auth Platform**, completa la marca, elige público **externo** y añade un único permiso: `https://www.googleapis.com/auth/gmail.send`. Permite enviar y nada más.
+2. En **Google Auth Platform**, completa la marca (la página principal y la política de privacidad salen de `site/`), elige público **externo** y añade tres permisos: `https://www.googleapis.com/auth/gmail.send`, que permite enviar y nada más, y `openid` y `.../auth/userinfo.email`, que dicen qué cuenta se eligió para que nadie tenga que escribirla. Ninguno permite leer el correo.
 3. Crea un cliente de tipo **App de escritorio**. El retorno es `http://127.0.0.1:{puerto}`, que ese tipo admite sin registrarlo.
 4. Mientras la app esté en **Testing**, añade como usuarios de prueba las cuentas que vayan a usarla. En ese estado la autorización caduca a los 7 días y hay que volver a conectar.
 5. Para distribuirla, pasa a **In production** y solicita la verificación. `gmail.send` es un permiso *sensible*: Google pide dominio propio, política de privacidad y una demostración en vídeo. Los plazos y los límites los fija Google; compruébalos en su consola.
@@ -27,7 +27,7 @@ export AIBOOK_GOOGLE_CLIENT_SECRET="…"
 cd app && pnpm tauri dev
 ```
 
-Las mismas variables, presentes al compilar, quedan incluidas en el binario. `release.yml` no las define: las versiones publicadas ofrecen solo la vía web hasta que se añadan como secretos.
+Las mismas variables, presentes al compilar, quedan incluidas en el binario. `release.yml` las toma de los secretos del repositorio con esos mismos nombres; si faltan, la versión publicada ofrece solo la vía web.
 
 Usa cuentas de prueba y un libro de dominio público. Antes, añade la dirección de Gmail a la *lista de correos personales aprobados* de Amazon (**Administrar contenido y dispositivos → Preferencias**); si falta, Gmail acepta el mensaje y Amazon lo descarta.
 
